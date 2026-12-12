@@ -154,24 +154,43 @@ try {
   assert.equal((await page.evaluate(() => window.__LAB3D_TEST__.state().params.invertY)), true)
   const m2Metrics = await page.evaluate(() => window.__LAB3D_TEST__.metrics())
 
-  // --- Mode 3: 360° Diorama + Tap-to-Move ---
+  // --- Mode 3: 4-District BG3 Diorama + Scheme A (Pan+Dial) & Scheme B (Orbit+LongPress) ---
   await page.click('#lab-tabs button[data-mode="diorama"]')
   await page.waitForFunction(() => window.__LAB3D_TEST__.state().mode === 'diorama', null, { timeout: 5000 })
   const m3Start = await page.evaluate(() => window.__LAB3D_TEST__.state().sim)
+  assert.equal(m3Start.camScheme, 'pan')
 
-  // Drag horizontal to spin diorama azimuth > 0.3 rad
-  await dragMouse(page, 100, 460, 240, 460, 10, 200)
-  const m3Spun = await page.evaluate(() => window.__LAB3D_TEST__.state().sim)
-  assert.ok(Math.abs(m3Spun.azimuth - m3Start.azimuth) > 0.3, `Mode 3 drag did not orbit: az=${m3Spun.azimuth}`)
+  // Scheme A-1: Drag canvas to pan camera pivot > 2.2 units & detach
+  await dragMouse(page, 250, 520, 120, 420, 10, 200)
+  const m3Panned = await page.evaluate(() => window.__LAB3D_TEST__.state().sim)
+  const panDist = Math.hypot(m3Panned.pivotX - m3Start.pivotX, m3Panned.pivotZ - m3Start.pivotZ)
+  assert.equal(m3Panned.camDetached, true, 'Scheme A drag did not detach camera')
+  assert.ok(panDist > 2.2, `Scheme A pan distance too small: ${panDist}`)
 
-  // Reset to clean front angle & tap courtyard center / arch to pathfind!
+  // Scheme A-2: Drag #diorama-dial horizontally to orbit azimuth > 0.35 rad
+  const dialBox = await page.locator('#diorama-dial').boundingBox()
+  assert.ok(dialBox && dialBox.width > 60, 'Missing #diorama-dial bounding box')
+  await page.mouse.move(dialBox.x + dialBox.width * 0.3, dialBox.y + dialBox.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(dialBox.x + dialBox.width * 0.85, dialBox.y + dialBox.height / 2, { steps: 10 })
+  await page.mouse.up()
+  const m3Dial = await page.evaluate(() => window.__LAB3D_TEST__.state().sim)
+  assert.ok(Math.abs(m3Dial.azimuth - m3Panned.azimuth) > 0.35, `Dial drag did not rotate azimuth: ${m3Dial.azimuth}`)
+
+  // Scheme A-3: Click #diorama-center to re-center onto character
+  await page.click('#diorama-center')
+  await page.evaluate(() => window.__LAB3D_TEST__.stepFrames(45, 1 / 60))
+  const m3Recentered = await page.evaluate(() => window.__LAB3D_TEST__.state().sim)
+  assert.equal(m3Recentered.camDetached, false, 'Center button did not re-attach camera')
+
+  // Scheme A-4: Reset & tap walkable courtyard ahead/left of spawn to trigger BFS pathfinding
   await page.click('#btn-reset')
   await page.waitForTimeout(50)
   const m3TapTargets = [
-    [195, 500],
-    [160, 520],
-    [245, 500],
-    [195, 450],
+    [130, 390],
+    [195, 320],
+    [255, 390],
+    [150, 350],
   ]
   let m3Walked = false
   for (const [tx, ty] of m3TapTargets) {
@@ -181,13 +200,47 @@ try {
     await page.mouse.up()
     await page.evaluate(() => window.__LAB3D_TEST__.stepFrames(15, 1 / 60))
     const st = await page.evaluate(() => window.__LAB3D_TEST__.state().sim)
-    if (st.pathLen > 0 || Math.hypot(st.px - 0, st.pz - 4.3) > 0.25) {
+    if (st.pathLen > 0 || Math.hypot(st.px - 0, st.pz - 11.5) > 0.25) {
       m3Walked = true
       break
     }
   }
   assert.ok(m3Walked, 'Mode 3 tap did not initiate pathfinding walk')
   await page.screenshot({ path: 'qa/lab3d/mode3_diorama.png' })
+
+  // Parabolic jump test across West Stepping-Stone Ravine (node 0 -> 28)
+  await page.evaluate(() => window.__LAB3D_TEST__.reset())
+  await page.evaluate(() => window.__LAB3D_TEST__.tapWorldNode(28))
+  let sawJump = false
+  for (let stepIdx = 0; stepIdx < 45; stepIdx++) {
+    await page.evaluate(() => window.__LAB3D_TEST__.stepFrames(2, 1 / 60))
+    const st = await page.evaluate(() => window.__LAB3D_TEST__.state().sim)
+    if (st.airborne && st.py > 0.85) {
+      sawJump = true
+      await page.screenshot({ path: 'qa/lab3d/mode3_jump.png' })
+      break
+    }
+  }
+  assert.ok(sawJump, 'Mode 3 did not perform parabolic auto-jump across ravine gap')
+
+  // Scheme B (Orbit + Long-press Scout Pan)
+  await page.click('#diorama-scheme')
+  const m3BStart = await page.evaluate(() => window.__LAB3D_TEST__.state().sim)
+  assert.equal(m3BStart.camScheme, 'orbit')
+  await dragMouse(page, 100, 460, 220, 460, 10, 140)
+  const m3BOrbited = await page.evaluate(() => window.__LAB3D_TEST__.state().sim)
+  assert.ok(Math.abs(m3BOrbited.azimuth - m3BStart.azimuth) > 0.3, `Scheme B drag did not orbit: ${m3BOrbited.azimuth}`)
+
+  await page.mouse.move(195, 500)
+  await page.mouse.down()
+  await page.waitForTimeout(290)
+  await page.mouse.move(120, 430, { steps: 8 })
+  await page.mouse.up()
+  const m3BScout = await page.evaluate(() => window.__LAB3D_TEST__.state().sim)
+  assert.equal(m3BScout.scoutTriggered, true, 'Scheme B long-press did not trigger scout mode')
+  assert.equal(m3BScout.camDetached, true, 'Scheme B scout did not detach camera')
+  assert.ok(Math.hypot(m3BScout.pivotX - m3BOrbited.pivotX, m3BScout.pivotZ - m3BOrbited.pivotZ) > 1.2,
+    'Scheme B long-press drag did not pan camera')
   const m3Metrics = await page.evaluate(() => window.__LAB3D_TEST__.metrics())
 
   // --- Mode 4: Momentum Marble Run (Stick + Slingshot) ---

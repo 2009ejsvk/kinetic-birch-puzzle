@@ -31,6 +31,7 @@ const resetBtn = document.getElementById('btn-reset')
 const tunerBtn = document.getElementById('btn-tuner')
 const muteBtn = document.getElementById('btn-mute')
 const tunerEl = document.getElementById('lab-tuner')
+const dockEl = document.getElementById('lab-dock')
 const hintEl = document.getElementById('lab-hint')
 
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' })
@@ -156,10 +157,26 @@ function switchMode(id) {
     particles = null
   }
 
+  if (dockEl) {
+    dockEl.innerHTML = ''
+    dockEl.hidden = true
+  }
+
   scene = new THREE.Scene()
   particles = createParticlePool(scene, 160)
   activeId = norm
-  activeMode = MODE_FACTORIES[norm]({ scene, camera, foley, particles, stick })
+  activeMode = MODE_FACTORIES[norm]({
+    scene,
+    camera,
+    foley,
+    particles,
+    stick,
+    dock: dockEl,
+    onParamSync: () => {
+      renderTuner()
+      if (activeMode) hintEl.textContent = activeMode.hint
+    },
+  })
 
   for (const btn of tabBtns) {
     btn.classList.toggle('active', btn.dataset.mode === norm)
@@ -280,6 +297,9 @@ window.__LAB3D_TEST__ = {
     activeMode?.setParam(k, v)
     renderTuner()
     hintEl.textContent = activeMode?.hint || ''
+  },
+  tapWorldNode(nodeId) {
+    return activeMode?.walkToNode?.(nodeId) ?? false
   },
   stepFrames(n = 30, dt = 1 / 60) {
     for (let i = 0; i < n; i++) {

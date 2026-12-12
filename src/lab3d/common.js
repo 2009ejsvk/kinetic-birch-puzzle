@@ -293,7 +293,7 @@ export function createGearMesh(teeth = 12, outerR = 2.0, thickness = 0.32, mater
   return mesh
 }
 
-export function createBeaconMesh(materials) {
+export function createBeaconMesh(materials, withHalo = true) {
   const group = new THREE.Group()
 
   const ring = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.075, 10, 24), materials.brass)
@@ -304,10 +304,13 @@ export function createBeaconMesh(materials) {
   gem.castShadow = true
   group.add(gem)
 
-  const halo = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.45, 24), materials.ghostRing)
-  halo.rotation.x = -Math.PI / 2
-  halo.position.y = -0.62
-  group.add(halo)
+  let halo = null
+  if (withHalo) {
+    halo = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.45, 24), materials.ghostRing)
+    halo.rotation.x = -Math.PI / 2
+    halo.position.y = -0.62
+    group.add(halo)
+  }
 
   group.userData = { ring, gem, halo }
   return group

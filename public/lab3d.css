@@ -212,6 +212,111 @@ html, body {
   accent-color: #ffd87a;
 }
 
+#lab-dock {
+  position: absolute;
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 40px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 11;
+  width: min(440px, calc(100vw - 20px));
+  padding: 6px 8px;
+  border-radius: 16px;
+  background: rgba(34, 21, 13, 0.82);
+  border: 1px solid rgba(255, 218, 152, 0.28);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.38);
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 8px;
+  pointer-events: auto;
+}
+
+#lab-dock[hidden] {
+  display: none;
+}
+
+#diorama-scheme,
+#diorama-center {
+  appearance: none;
+  border: 1px solid rgba(255, 218, 152, 0.3);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffe3aa;
+  font-size: 12px;
+  font-weight: 700;
+  height: 36px;
+  padding: 0 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+
+#diorama-scheme.is-orbit,
+#diorama-center.detached {
+  background: linear-gradient(180deg, #ffd87a 0%, #e09c38 100%);
+  color: #2f1809;
+  border-color: #ffd87a;
+}
+
+#diorama-scheme:active,
+#diorama-center:active {
+  transform: scale(0.95);
+}
+
+#diorama-dial {
+  position: relative;
+  height: 36px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 218, 152, 0.26);
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 214, 130, 0.22) 0 2px,
+      transparent 2px 14px
+    ),
+    rgba(20, 12, 7, 0.65);
+  background-position: 0 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px;
+  touch-action: none;
+  cursor: grab;
+  overflow: hidden;
+}
+
+#diorama-dial:active {
+  cursor: grabbing;
+  border-color: rgba(255, 214, 130, 0.65);
+}
+
+#diorama-dial .dial-snap {
+  appearance: none;
+  border: 0;
+  background: rgba(34, 21, 13, 0.72);
+  color: #ffd87a;
+  font-size: 14px;
+  font-weight: 800;
+  width: 28px;
+  height: 26px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+#diorama-dial .dial-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: rgba(255, 232, 186, 0.85);
+  pointer-events: none;
+  letter-spacing: 0.04em;
+}
+
 #lab-hint {
   position: absolute;
   bottom: max(12px, env(safe-area-inset-bottom));
