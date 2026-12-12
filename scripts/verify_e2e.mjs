@@ -45,40 +45,58 @@ try{
     const {width,height}=page.viewportSize()
     const sheet=await page.locator('#sheet').boundingBox()
     const fret=await page.locator('#fret').boundingBox()
+    // The manual hides the primary buttons but reserves their grid row.
+    const controls=await page.locator('#controls').evaluate(el=>el.getBoundingClientRect().toJSON())
     const dock=await page.locator('#dock').boundingBox()
-    assert.equal(sheet.y+sheet.height+16,dock.y)
-    assert.deepEqual(dock,{x:sheet.x,y:height-54,width:sheet.width,height:44})
+    assert.ok(Math.abs(sheet.y-height*.52-6)<.02)
+    assert.equal(controls.y,sheet.y+sheet.height+14)
+    assert.deepEqual([controls.x,controls.width,controls.height],[sheet.x,sheet.width,64])
+    assert.deepEqual(dock,{x:sheet.x,y:controls.y+controls.height+14,width:sheet.width,height:44})
+    assert.ok(height-dock.y-dock.height>=64)
     assert.deepEqual(fret,{x:sheet.x+6,y:sheet.y+6,width:sheet.width-12,height:sheet.height-12})
-    if(width===690)assert.equal(sheet.width,420)
+    if(width===690)assert.equal(sheet.width,380)
     assert.ok(await page.locator('#hand').isVisible())
     await blank()
     return sheet
   }
   async function checkAllButtonsReachable(){
     const {width,height}=page.viewportSize()
+    const sheet=await checkSheet()
     const left=await page.locator('main.left-hand').count()>0
+    const pivot={x:left?0:width,y:height}
     const buttons=await page.locator('button:visible').evaluateAll(list=>list.map(b=>{
       const {x,y,width,height}=b.getBoundingClientRect()
       return {id:b.id||b.getAttribute('aria-label'),x,y,width,height,dock:!!b.closest('#dock')}
     }))
     const s=await state()
     assert.equal(buttons.filter(b=>b.dock).length,8)
-    const controls=s.complete?['play','wheel']:!s.selected?['pick','wheel']:
+    const controls=s.manualOpen?['manualClose']:s.complete?['play','wheel']:!s.selected?['pick','wheel']:
       s.parts.length-s.installed.length===1?['putback','rotate','seat']:['putback','pick','target','rotate','seat']
-    if(s.manualOpen)controls.push('manualClose')
     assert.deepEqual(buttons.filter(b=>!b.dock).map(b=>b.id),controls)
-    for(const b of buttons){
-      const detail=JSON.stringify({width,height,left,b})
-      assert.ok(b.y>=height*(b.dock ? .50 : .48)&&b.y+b.height<=height,detail)
-      assert.ok(b.x>=0&&b.x+b.width<=width,detail)
-      if(width===690)assert.ok(b.y>=415&&(left?b.x+b.width<=432:b.x>=258),detail)
+    const radii=[],primaryR={}
+    for(const [i,b] of buttons.entries()){
+      const r=Math.hypot(b.x+b.width/2-pivot.x,b.y+b.height/2-pivot.y)
+      radii.push(r)
+      const detail=JSON.stringify({width,height,left,b,r})
+      assert.ok(b.y>=sheet.y+sheet.height&&b.y+b.height<=height-60,detail)
+      assert.ok(b.x>=sheet.x&&b.x+b.width<=sheet.x+sheet.width,detail)
+      if(width<=690){
+        assert.ok(r>=100&&r<=350,detail)
+        if(['seat','wheel','rotate','target'].includes(b.id)){
+          assert.ok(r>=145&&r<=285,detail)
+          primaryR[b.id]=r
+        }
+      }
+      for(const a of buttons.slice(0,i)){
+        assert.ok(a.x+a.width<=b.x||b.x+b.width<=a.x||a.y+a.height<=b.y||b.y+b.height<=a.y,
+          'Overlapping '+a.id+' and '+detail)
+      }
     }
-    const x=Math.min(...buttons.map(b=>b.x)),right=Math.max(...buttons.map(b=>b.x+b.width))
-    const y=Math.min(...buttons.map(b=>b.y)),bottom=Math.max(...buttons.map(b=>b.y+b.height))
+    const bottomClearance=height-Math.max(...buttons.map(b=>b.y+b.height))
     const dock=buttons.filter(b=>b.dock)
-    assert.ok(Math.max(...dock.map(b=>b.x+b.width))-Math.min(...dock.map(b=>b.x))<=330)
-    await blank()
-    return {x,right,y,bottom}
+    assert.equal(Math.max(...dock.map(b=>b.x+b.width))-Math.min(...dock.map(b=>b.x)),293)
+    for(const b of buttons.filter(b=>!b.dock))assert.ok(b.y+b.height+6<=Math.min(...dock.map(d=>d.y)))
+    return {rMin:Math.min(...radii),rMax:Math.max(...radii),seatOrWheelR:primaryR.seat??primaryR.wheel??null,primaryR,bottomClearance}
   }
   async function checkManual(){
     const s=await state()
@@ -88,29 +106,31 @@ try{
     const paths=await page.locator('#blueprint path').count()
     assert.ok(paths>=10)
     assert.equal(await page.locator('#blueprint').textContent(),'')
-    await checkAllButtonsReachable()
-    return paths
+    return {paths,reach:await checkAllButtonsReachable()}
   }
   async function auditHands(){
     const {width,height}=page.viewportSize()
     await page.locator('#levels button').nth(1).tap()
     for(const hand of ['right','left']){
       const sheet=await checkSheet()
-      if(width===690)assert.equal(sheet.x,hand==='right'?258:12)
+      const edge=width===690?42:width===412?26:22
+      assert.equal(sheet.x,hand==='right'?width-edge-sheet.width:edge)
+      assert.equal(sheet.width,Math.min(width-2*edge,380))
+      assert.equal(await page.locator('main.left-hand').count(),Number(hand==='left'))
       const idle=await checkAllButtonsReachable()
       await page.locator('#guide').tap()
-      await checkManual()
+      const idleManual=await checkManual()
       await page.locator('#guide').tap()
       assert.ok(!(await state()).manualOpen)
       await page.locator('#pick').tap()
       const held=await checkAllButtonsReachable()
       await page.locator('#guide').tap()
-      await checkManual()
-      const close=await page.locator('#manualClose').boundingBox()
+      const heldManual=await checkManual()
+      assert.deepEqual(heldManual.reach,idleManual.reach)
       await page.locator('#manualClose').tap()
       assert.ok(await page.locator('#manual').isHidden())
       await putback()
-      console.log(width+'×'+height,hand,{idle,held,close})
+      console.log(width+'×'+height,hand,JSON.stringify({idle,held,manual:heldManual.reach}))
       await page.locator('#hand').tap()
     }
     await page.locator('#levels button').first().tap()
@@ -434,7 +454,7 @@ try{
     assert.notEqual((await state()).target,'P1')
     await shot('09_fold_stage2')
     await tap('guide')
-    console.log('manual paths',await checkManual(),'· zero text')
+    console.log('manual paths',(await checkManual()).paths,'· zero text')
     await shot('10_manual_stage2')
     await tap('manualClose')
     assert.ok(await page.locator('#manual').isHidden())
@@ -469,8 +489,10 @@ try{
     const path=await page.evaluate(()=>window.foldThumb)
     assert.ok(path.length>=48&&path.every(p=>p.pointer==='touch'&&p.id&&p.type!=='pointercancel'))
     const minX=Math.min(...path.map(p=>p.x)),minY=Math.min(...path.map(p=>p.y))
-    assert.ok(minX>=258&&minY>=415,JSON.stringify({minX,minY}))
-    console.log('690×830 · all stages · minX',minX,'· minY',minY,'· touch events',path.length,'· sheet',sheet)
+    const radii=path.map(p=>Math.hypot(690-p.x,830-p.y))
+    const reach={minX,minY,rMin:Math.min(...radii),rMax:Math.max(...radii)}
+    assert.ok(minX>=258&&minY>=415&&reach.rMin>=100&&reach.rMax<=350,JSON.stringify(reach))
+    console.log('690×830 · all stages',reach,'· touch events',path.length,'· sheet',sheet)
     await cdp.detach()
   }
   await foldPhone()

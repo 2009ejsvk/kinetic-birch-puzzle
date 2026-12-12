@@ -22,8 +22,8 @@ function resize(){
   updateCamera()
 }
 function updateCamera(){
-  scale=macro?Math.min(width/145,height/149):zoom*Math.min(width/s.view,(split-76)/119)
-  const center=macro?height*.5:(split-64)*.5
+  scale=macro?Math.min(width/145,height/149):zoom*Math.min(width/s.view,(split-22)/119)
+  const center=macro?height*.5:split*.505
   Object.assign(camera,{left:-width/(2*scale),right:width/(2*scale),top:center/scale,bottom:(center-height)/scale})
   const target=focus
   camera.position.copy(target).addScaledVector(V(Math.sin(yaw)*Math.cos(elev),Math.sin(elev),Math.cos(yaw)*Math.cos(elev)),425)
