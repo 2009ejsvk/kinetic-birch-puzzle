@@ -1,4 +1,9 @@
 import * as THREE from 'three'
+import {EffectComposer} from 'three/addons/postprocessing/EffectComposer.js'
+import {RenderPass} from 'three/addons/postprocessing/RenderPass.js'
+import {UnrealBloomPass} from 'three/addons/postprocessing/UnrealBloomPass.js'
+import {OutputPass} from 'three/addons/postprocessing/OutputPass.js'
+import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js'
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js'
 import {extrude} from '../cad/extrude.js'
 import {THICKNESS} from '../cad/shapes.js'
@@ -161,11 +166,120 @@ export function studio(main){
       band.material.color.setHex(impact===part&&flash>.1?0xffdf79:0xffa52b)
     }
   }
-  function populate(solids,stage){
+  let composer,passes=[],batches=[],lamps=[]
+  function resizeEffects(width,height){
+    composer?.setSize(width,height)
+  }
+  function cartridgeModel(s){
+    const {theme,atlas,texture}=s
+    main.classList.add('cartridge')
+    main.style.setProperty('--top',theme.bgTop??'#f3e2cb')
+    main.style.setProperty('--bottom',theme.bgBottom??'#c79a76')
+    const span=Math.max(s.view,s.height??0,140)
+    key.target.position.fromArray(s.focus)
+    key.position.copy(key.target.position).add(new THREE.Vector3(-.7,1.1,1).multiplyScalar(span))
+    Object.assign(key.shadow.camera,{left:-span,right:span,top:span,bottom:-span,far:span*4})
+    key.shadow.camera.updateProjectionMatrix()
+    contact.scale.set(s.view*.97,s.view*.54,1)
+    contact.position.set(s.focus[0],-.02,s.focus[2])
+    for(const l of theme.lanternLights??[]){
+      const light=new THREE.PointLight(l.color??0xff9933,(l.intensity??1)*28,l.distance??100,2)
+      light.position.fromArray(l.pos)
+      lamps.push(light)
+      scene.add(light)
+    }
+    renderer.info.autoReset=false
+    renderer.toneMapping=THREE.ACESFilmicToneMapping
+    renderer.toneMappingExposure=.82
+    renderer.setPixelRatio(Math.min(devicePixelRatio,1.65))
+    const target=new THREE.WebGLRenderTarget(1,1,{type:THREE.HalfFloatType,samples:4})
+    composer=new EffectComposer(renderer,target)
+    const bloom=new UnrealBloomPass(new THREE.Vector2(1,1),.53,.45,1.14)
+    // Keep the canvas transparent over the linen and tray.
+    Object.assign(bloom.blendMaterial,{blending:THREE.CustomBlending,blendSrc:THREE.OneFactor,
+      blendDst:THREE.OneFactor,blendSrcAlpha:THREE.ZeroFactor,blendDstAlpha:THREE.OneFactor})
+    passes=[new RenderPass(scene,camera),bloom,new OutputPass()]
+    for(const pass of passes)composer.addPass(pass)
+    function veneer(){
+      const mat=new THREE.MeshStandardMaterial({map:faceMap,roughness:.64})
+      mat.onBeforeCompile=shader=>{
+        shader.uniforms.contactMap={value:texture}
+        shader.vertexShader='attribute vec2 stockAtlas; attribute vec4 ply; varying vec2 chart; varying vec4 stock;\n'+
+          shader.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nchart=stockAtlas;stock=ply;')
+        shader.fragmentShader='uniform sampler2D contactMap; varying vec2 chart; varying vec4 stock;\n'+
+          shader.fragmentShader.replace('#include <color_fragment>',`#include <color_fragment>
+            vec3 baked=texture2D(contactMap,chart).rgb;
+            vec3 wood=stock.z>1.5?vec3(.095,.15,.34):mix(vec3(.93,.77,.62),vec3(.34,.165,.088),stock.z);
+            wood*=mix(vec3(.48,.28,.13),vec3(1.),baked.g);
+            float band=.87+.21*cos(9.424778*stock.x);
+            wood=mix(wood,vec3(.295,.131,.055)*band,stock.y);
+            diffuseColor.rgb*=wood*mix(mix(.2,1.,baked.r),.89,stock.y);`)
+          .replace('#include <opaque_fragment>',`
+            // Only amber emission crosses the HDR bright-pass threshold.
+            outgoingLight=min(outgoingLight,vec3(1.03));
+            float bounce=baked.b*(1.-stock.y);
+            outgoingLight+=vec3(1.,.37,.043)*(.44*bounce+2.1*smoothstep(.74,1.,bounce)+stock.w*2.9);
+            #include <opaque_fragment>`)
+      }
+      mat.customProgramCacheKey=()=>'ply-v1'
+      return mat
+    }
+    // Bake rest transforms once per driver. Interactive parts remain individual
+    // meshes for ray picking, continuous insertion and rejection feedback.
+    const grouped=new Map()
+    for(const o of s.solids){
+      const id=o.part?o:o.driver
+      if(!grouped.has(id))grouped.set(id,[])
+      grouped.get(id).push(o)
+    }
+    for(const [id,items] of grouped){
+      const fixedGroup=typeof id==='string'
+      const geos=[],lines=[]
+      for(const o of items){
+        const geo=extrude(o.profile,2,o,atlas)
+        if(fixedGroup)geo.applyMatrix4(o.rest)
+        geos.push(geo)
+        for(const path of o.engrave??[])for(let i=1;i<path.length;i++){
+          for(const pt of [path[i-1],path[i]]){
+            const v=new THREE.Vector3(...pt,1.012)
+            if(fixedGroup)v.applyMatrix4(o.rest)
+            lines.push(...v.toArray())
+          }
+        }
+      }
+      const geometry=geos.length===1?geos[0]:mergeGeometries(geos)
+      if(geos.length>1)for(const g of geos)g.dispose()
+      const mesh=new THREE.Mesh(geometry,veneer())
+      if(lines.length){
+        const g=new THREE.BufferGeometry()
+        g.setAttribute('position',new THREE.Float32BufferAttribute(lines,3))
+        mesh.add(new THREE.LineSegments(g,outline))
+      }
+      mesh.name=fixedGroup?id:items[0].name
+      mesh.castShadow=mesh.receiveShadow=true
+      mesh.matrixAutoUpdate=false
+      model.add(mesh)
+      if(fixedGroup){
+        batches.push({mesh,id,delta:s.delta})
+        for(const o of items){o.batched=true;o.mesh=mesh}
+      }else items[0].mesh=mesh
+    }
+  }
+  function populate(solids,stage,s){
     for(const {band} of lips){band.geometry.dispose();band.material.dispose()}
     lips.length=0
-    for(const m of model.children){m.geometry.dispose();m.children[0]?.geometry.dispose();m.material[0].dispose()}
+    for(const m of model.children){
+      m.geometry.dispose()
+      m.children[0]?.geometry.dispose()
+      ;(m.material[0]??m.material).dispose()
+    }
+    for(const p of passes)p.dispose()
+    composer?.dispose()
+    for(const l of lamps)scene.remove(l)
+    composer=null;lamps=[];batches=[];passes=[]
     model.clear()
+    if(s?.blueprint)return cartridgeModel(s)
+    main.classList.remove('cartridge')
     const base=solids.find(o=>o.name==='plinth')
     contact.scale.set(140,base?65:140,1)
     contact.position.set(0,-.02,base?base.pose(0).elements[14]:0)
@@ -200,7 +314,7 @@ export function studio(main){
   dust.frustumCulled=false;dust.visible=false;scene.add(dust)
   let from,birth=0
   function burst(p,now){from=p;birth=now;dust.visible=true}
-  function draw(now){
+  function draw(now,angle){
     if(dust.visible){
       const t=(now-birth)/530
       if(t>1)dust.visible=false
@@ -210,7 +324,14 @@ export function studio(main){
       }
       dust.instanceMatrix.needsUpdate=true
     }
-    renderer.render(scene,camera)
+    if(composer){
+      for(const {mesh,id,delta} of batches){
+        mesh.matrix.copy(delta(id,angle))
+        mesh.matrixWorldNeedsUpdate=true
+      }
+      renderer.info.reset()
+      composer.render()
+    }else renderer.render(scene,camera)
   }
-  return {renderer,camera,populate,lightJoints,url,draw,burst,dust}
+  return {renderer,camera,populate,lightJoints,url,draw,burst,dust,resizeEffects}
 }

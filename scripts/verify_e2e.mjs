@@ -30,7 +30,7 @@ try{
   page.on('console',m=>{if(m.type()==='error')issue(m.text())})
   page.on('requestfailed',r=>issue(r.url()+' '+r.failure().errorText))
   page.on('response',r=>{if(r.status()>=400)issue(r.status()+' '+r.url())})
-  await page.goto('http://127.0.0.1:'+server.address().port)
+  await page.goto('http://127.0.0.1:'+server.address().port+'/?legacy=1')
   await page.waitForFunction(()=>!!window.__KINETIC_TEST__,null,{timeout:15000})
   const state=()=>page.evaluate(()=>window.__KINETIC_TEST__.state())
   const transform=()=>page.evaluate(()=>window.__KINETIC_TEST__.transforms())

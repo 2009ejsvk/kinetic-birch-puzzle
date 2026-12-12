@@ -5,7 +5,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url'
 import {resolve,extname,sep} from 'node:path'
 
 const paths={'/vendor/three/':'node_modules/three','/src/':'src','/output/':'output','/':'public'}
-const mime={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.svg':'image/svg+xml','.png':'image/png'}
+const mime={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.json':'application/json','.svg':'image/svg+xml','.png':'image/png','.webp':'image/webp'}
 export function serve(port=Number(process.env.PORT||8931)){
   const server=http.createServer(async(req,res)=>{
     try{

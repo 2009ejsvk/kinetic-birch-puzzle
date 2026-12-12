@@ -2,3 +2,11 @@ node_modules/
 dist/
 qa/
 docs/
+__pycache__/
+*.pyc
+public/puzzles/engine_bench/
+public/puzzles/songbird_v3/
+public/puzzles/songbird_waffle/
+output/laser_sheets/engine_bench.svg
+output/laser_sheets/songbird_v3.svg
+output/laser_sheets/songbird_waffle.svg

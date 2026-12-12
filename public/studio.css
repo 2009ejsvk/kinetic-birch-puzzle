@@ -17,6 +17,11 @@ button svg{width:29px;height:29px;fill:none;stroke:currentColor;stroke-width:2.1
 #levels button:after{content:"";width:8px;height:8px;border-radius:50%;box-shadow:inset 0 1.5px 2px #4e2c1ab3,0 1px 1px #fff9;background:#bca28a}
 #levels .active:after{background:#74431e;outline:1.7px solid #8b552e;outline-offset:4px}
 #levels .done:after{background:#754526}
+main.cartridge #levels{padding:0 3px;background:#fff3dd38;box-shadow:inset 0 1px 3px #0006,0 1px #ffffff38}
+main.cartridge #levels button{width:20px;height:36px}
+main.cartridge #levels button:after{background:#e7d3b6;box-shadow:inset 0 1px 2px #3b2210b3,0 1px 2px #0005}
+main.cartridge #levels .active:after{background:#ffcf87;outline:1.7px solid #ffe4b5;outline-offset:4px}
+main.cartridge #levels .done:after{background:#ffdca8}
 #controls,#dock{display:flex;width:100%;align-items:center;justify-content:flex-end;pointer-events:none}
 #controls{z-index:3;height:64px;gap:clamp(6px,2vw,12px)}
 #controls[inert]{visibility:hidden}
@@ -76,3 +81,5 @@ main.macro{width:100vw;--split:100%}
   #fret .ready{transform:translateY(var(--rise));filter:drop-shadow(0 .7px .4px #46251099)}
   #rotate.hint{outline:2px solid #c87a27;outline-offset:3px}
 }
+main.cartridge{background:radial-gradient(ellipse at 36% 24%,#fff5df88,transparent 58%),linear-gradient(var(--top),var(--bottom)),var(--linen)}
+main.cartridge #bench{background:none}

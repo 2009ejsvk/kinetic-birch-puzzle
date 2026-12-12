@@ -1,28 +1,47 @@
 import {Vector3,Raycaster,Plane} from 'three'
-import {approach,seated,glide,liftDistance} from '../cad/clearance.js'
+import {loadCartridge} from '../cad/cartridge.js'
+import {approach,obstruction,seated,glide,liftDistance} from '../cad/clearance.js'
 import {stage,allowed,sheetPath} from '../cad/stages.js'
 import {pathData,bounds,PI} from '../cad/shapes.js'
-import {unlock,toggle,sound} from '../audio/woodAudio.js'
+import {createBirchFoley} from '../audio/birchFoley.js'
 import {studio} from './studio.js'
 
 const $=q=>document.querySelector(q),main=$('main'),bench=$('#bench'),fret=$('#fret')
 const levels=[...document.querySelectorAll('#levels button')]
-const {renderer,camera,populate,lightJoints,url,draw,burst,dust}=studio(main)
+const CAMPAIGN=['biplane','theatre','gondola','tourbillon','lighthouse','orrery']
+const params=new URLSearchParams(location.search)
+const legacyMode=params.get('legacy')==='1'
+const singleId=params.get('puzzle')
+const cartridgeCache=new Map()
+const fetchCartridge=id=>(cartridgeCache.has(id)||cartridgeCache.set(id,loadCartridge(id)),cartridgeCache.get(id))
+let cartridge=singleId?await fetchCartridge(singleId):!legacyMode?await fetchCartridge(CAMPAIGN[0]):null
+const foley=createBirchFoley()
+const unlock=()=>foley.unlock()
+const toggle=()=>{foley.setMuted(!foley.isMuted());return !foley.isMuted()}
+const {renderer,camera,populate,lightJoints,url,draw,burst,dust,resizeEffects}=studio(main)
 const reticle=$('#aim')
 const V=(...a)=>new Vector3(...a),pos=m=>V().setFromMatrixPosition(m)
 const clamp=(v,l,h)=>Math.max(l,Math.min(h,v))
 const completed=new Set(),pointers=new Map()
 const manual=$('#manual'),guide=$('#guide')
 let targetJoint,hoverPos,focus,zoom=1,zoomGoal=1,pinch
-let s,installed,selected,gesture,animation,yaw,elev,angle,speed,width,height,split,scale,macro=false
+let s,installed,selected,gesture,animation,yaw,elev,angle,speed,width,height,split,scale,macro=false,activeStage=1,loadSeq=0
 let lastDrop,tip,parked,dirty=true,last=0,tickTime=0
+function sound(kind){
+  if(kind==='punch')foley.popFromSheet(1)
+  else if(kind==='tick')foley.slideWood(.45)
+  else if(kind==='snap')foley.seatMortise(1.1,Math.max(1,installed?.size??1))
+  else if(kind==='gear')foley.gearTick(Math.max(.6,Math.abs(speed??0)*.45),16)
+  else if(kind==='stop')foley.popFromSheet(2.2)
+  else if(kind==='complete')foley.awakenChord()
+}
 function resize(){
   width=main.clientWidth;height=main.clientHeight;split=bench.clientHeight
-  renderer.setSize(width,height)
+  renderer.setSize(width,height);resizeEffects(width,height)
   updateCamera()
 }
 function updateCamera(){
-  scale=macro?Math.min(width/145,height/149):zoom*Math.min(width/s.view,(split-22)/119)
+  scale=macro?Math.min(width/145,height/149):zoom*Math.min(width/s.view,(split-22)/(s.height??119))
   const center=macro?height*.5:split*.505
   Object.assign(camera,{left:-width/(2*scale),right:width/(2*scale),top:center/scale,bottom:(center-height)/scale})
   const target=focus
@@ -38,18 +57,24 @@ function project(v){
 function screen(x,y,v){
   return V(x*2/width-1,1-y*2/height,v.clone().project(camera).z).unproject(camera)
 }
+function trayShape(p){
+  if(p.sheetAngle==null)return sheetPath(p)
+  return sheetPath({...p,step:p.sheetAngle*2/PI})
+}
 function start(id){
-  s=stage(id);installed=new Set();s.driveState.installed=installed;lastDrop=null;angle=speed=0;selected=gesture=animation=null
+  s=cartridge??stage(id);installed=new Set();s.driveState.installed=installed;lastDrop=null;angle=speed=0;selected=gesture=animation=null
+  if(legacyMode)activeStage=s.id
   yaw=s.yaw;elev=s.elev;dust.visible=false
   tip=targetJoint=hoverPos=pinch=null;parked=false
   zoom=zoomGoal=1;focus=V(...s.focus);pointers.clear()
-  populate(s.solids,s.id)
+  populate(s.solids,s.id,s)
+  $('#levels').hidden=!!singleId
   const [w,h]=s.sheet
   fret.setAttribute('viewBox','0 0 '+w+' '+h)
   fret.innerHTML='<defs><filter id="recess" x="-15%" y="-15%" width="130%" height="130%"><feOffset dy="1.3" dx=".5"/><feGaussianBlur stdDeviation=".42"/><feComposite in2="SourceAlpha" operator="arithmetic" k2="-1" k3="1" result="prev"/><feFlood flood-color="#341909"/><feComposite in2="prev" operator="in"/><feComposite in2="SourceGraphic" operator="over"/></filter><pattern id="wood" patternUnits="userSpaceOnUse" width="'+w+'" height="'+h+'"><image href="'+url+'" width="'+w+'" height="'+h+'" preserveAspectRatio="none"/></pattern></defs>'
   for(const p of s.parts){
     p.turn=p.turnGoal=p.visTurn=p.step
-    const cut=sheetPath(p)
+    const cut=trayShape(p)
     p.contour=cut.outer
     for(const k of ['void','part']){
       const el=document.createElementNS(fret.namespaceURI,'path')
@@ -68,7 +93,7 @@ function ui(){
   for(const p of s.parts){
     p.partEl.style.display=installed.has(p.name)||p===selected?'none':''
   }
-  levels.forEach((b,i)=>{b.classList.toggle('active',i+1===s.id);b.classList.toggle('done',completed.has(i+1))})
+  levels.forEach((b,i)=>{b.hidden=legacyMode&&i>=3;b.classList.toggle('active',i+1===activeStage);b.classList.toggle('done',completed.has(i+1))})
   const busy=animation?.ok||animation?.returning
   $('#controls').classList.toggle('holding',!!selected)
   $('#play').hidden=remaining.length!==0
@@ -165,6 +190,7 @@ function liftPart(p){
     selected.visTurn=selected.turnGoal=selected.turn
     selected.partEl.classList.add('ready')
   }
+  if(cartridge){angle=0;place()}
   p.visTurn=p.turnGoal=p.turn
   selected=p;selected.partEl.classList.remove('ready')
   const open=openSockets()
@@ -205,7 +231,14 @@ function attempt(p,q,putback=false){
   // A quick second tap can arrive halfway between sockets. Complete the
   // free hover glide before starting the collision-checked insertion.
   if(result==='fit'){
-    path=approach(s,p,endAngle,installed,staging.clone().sub(pos(p.pose(endAngle))))
+    const fromOffset=staging.clone().sub(pos(p.pose(endAngle)))
+    if(cartridge){
+      const dir=glide(p,endAngle).normalize(),stroke=dir.clone().multiplyScalar(p.insert.travel)
+      const high=dir.clone().multiplyScalar(Math.max(p.insert.travel,liftDistance))
+      path=[[fromOffset,stroke,V()],[fromOffset,high,stroke,V()],
+        [fromOffset,fromOffset.clone().addScaledVector(dir,liftDistance),high,stroke,V()]]
+        .find(c=>!obstruction(s,p,endAngle,installed,c))
+    }else path=approach(s,p,endAngle,installed,fromOffset)
     if(!path)result='blocked'
   }
   const ok=result==='fit'
@@ -221,13 +254,24 @@ function attempt(p,q,putback=false){
 }
 function place(){
   for(const o of s.solids){
+    if(o.batched)continue
     o.mesh.visible=!o.part||installed.has(o.part)
     o.mesh.matrix.copy(seated(o,angle));o.mesh.matrixWorldNeedsUpdate=true
-    o.mesh.material[0].emissive.setHex(0)
+    const mat=o.mesh.material[0]??o.mesh.material
+    mat.emissive.setHex(0)
   }
   $('#wheel svg').style.transform='rotate('+(-angle)+'rad)'
   $('#wheel i').style.transform='rotate('+(-angle)+'rad)'
   lightJoints(installed,!!selected&&!animation?.returning,targetJoint?.name,.55)
+}
+function positionAssembly(p,rootMatrix,refAngle=angle){
+  const xform=rootMatrix.clone().multiply(p.pose(refAngle).clone().invert())
+  for(const o of s.solids){
+    if(o.part!==p.name)continue
+    o.mesh.visible=true
+    o.mesh.matrix.copy(xform).multiply(o.pose(refAngle))
+    o.mesh.matrixWorldNeedsUpdate=true
+  }
 }
 function animate(now){
   const {p,ok,from,returning,result}=animation
@@ -235,11 +279,10 @@ function animate(now){
   const t=clamp((elapsed-animation.glideTime)/(ok?355:returning?350:245),0,1)
   const {path,startAngle,endAngle,teeth,startTurn,endTurn}=animation
   const end=pos(p.pose(endAngle))
-  const m=p.mesh.matrix
   p.mesh.visible=true
   if(elapsed<animation.glideTime){
     const u=clamp(elapsed/animation.glideTime,0,1)
-    m.copy(from).setPosition(pos(from).lerp(animation.staging,1-(1-u)**3))
+    positionAssembly(p,from.clone().setPosition(pos(from).lerp(animation.staging,1-(1-u)**3)))
   }else if(ok){
     const a=Math.min(1,t/.5),travel=clamp((t-.5)*2,0,1)
     if(teeth){
@@ -251,12 +294,8 @@ function animate(now){
     const u=(path.length-2)*ease,i=Math.floor(u)
     const offset=a===1?path.at(-2).clone().multiplyScalar((1-travel)**2):
       path[i].clone().lerp(path[i+1],u-i)
-    for(const o of s.solids)if(o.part===p.name){
-      const target=seated(o,endAngle,o===p?showTurn:0)
-      o.mesh.visible=true
-      o.mesh.matrix.copy(target).setPosition(pos(target).add(offset))
-      o.mesh.matrixWorldNeedsUpdate=true
-    }
+    const root=seated(p,endAngle,showTurn)
+    positionAssembly(p,root.setPosition(pos(root).add(offset)),endAngle)
   }else{
     const lift=pos(from)
     const bounce=result==='return'?0:Math.sin(Math.min(1,t*1.45)*PI)
@@ -267,9 +306,10 @@ function animate(now){
       const offset=V(cx,cy,0).applyMatrix4(from).sub(pos(from))
       lift.lerp(screen(dest.x,dest.y,lift).sub(offset),r*r*(3-2*r))
     }
-    m.copy(from).setPosition(lift)
+    positionAssembly(p,from.clone().setPosition(lift))
     const flash=result==='return'?0:Math.max(0,1-t*1.6)
-    p.mesh.material[0].emissive.setRGB(.36*flash,.095*flash,0)
+    const mat=p.mesh.material[0]??p.mesh.material
+    mat.emissive.setRGB(.36*flash,.095*flash,0)
     if(!returning)lightJoints(installed,true,targetJoint.name,.55+.45*flash)
   }
   if(t>=1){
@@ -278,7 +318,7 @@ function animate(now){
       p.placedTurn=p.turn
       installed.add(p.name)
       burst(end,now);sound('snap')
-      if(installed.size===s.parts.length){completed.add(s.id);speed=2.5;sound('complete')}
+      if(installed.size===s.parts.length){completed.add(activeStage);speed=2.5;sound('complete')}
     }
     if(ok||returning){p.visTurn=p.turnGoal=p.turn;selected=tip=hoverPos=null;parked=false;if(ok)targetJoint=null}
     animation=null;ui();place()
@@ -288,7 +328,7 @@ function frame(now){
   const dt=clamp((now-last)/1000,0,.04);last=now
   const goal=V(...s.focus)
   if(gesture?.kind==='lift'&&gesture.moved)goal.copy(focus)
-  else if(selected&&targetJoint&&zoom>1.05)goal.lerp(pos(targetJoint.pose(angle)),clamp((zoom-1.05)*2,0,1))
+  else if(selected&&targetJoint&&zoom>1.05)goal.lerp(targetJoint.insert?.targetFocus?V(...targetJoint.insert.targetFocus):pos(targetJoint.pose(angle)),clamp((zoom-1.05)*2,0,1))
   if(zoom!==zoomGoal||!focus.equals(goal)){
     const blend=1-Math.exp(-dt*14)
     zoom+=(zoomGoal-zoom)*blend
@@ -318,15 +358,13 @@ function frame(now){
     place()
     if(animation)animate(now)
     if(!animation&&selected){
-      const m=loose(selected,tip)
-      selected.mesh.visible=true
-      selected.mesh.matrix.copy(m)
+      positionAssembly(selected,loose(selected,tip))
       if(!reticle.hidden){
         const q=tip
         reticle.style.transform='translate('+q.x+'px,'+q.y+'px)'
       }
     }
-    draw(now)
+    draw(now,angle)
   }
   requestAnimationFrame(frame)
 }
@@ -342,6 +380,7 @@ function ray(q){
   return raycaster.ray
 }
 function crankHit(q){
+  if(cartridge)return
   ray(q)
   const meshes=s.solids.filter(o=>o.mesh.visible).map(o=>o.mesh)
   for(const mesh of meshes)mesh.updateMatrixWorld()
@@ -354,9 +393,10 @@ function crankHit(q){
 }
 function heldHit(q){
   if(!selected||!selected.mesh.visible)return false
-  selected.mesh.updateMatrixWorld()
+  const meshes=s.solids.filter(o=>o.part===selected.name&&o.mesh.visible).map(o=>o.mesh)
+  for(const m of meshes)m.updateMatrixWorld()
   ray(q)
-  if(raycaster.intersectObject(selected.mesh,false).length>0)return true
+  if(raycaster.intersectObjects(meshes,false).length>0)return true
   return dist(q,project(pos(selected.mesh.matrix)))<28
 }
 function pointerAngle(q,g){
@@ -510,9 +550,10 @@ function renderManual(){
     return `<svg x="${x-size/2}" y="${y-size/2}" width="${size}" height="${size}" viewBox="${svg.getAttribute('viewBox')}">${svg.innerHTML}</svg>`
   }
   function part(index,x,y,tier,w=66,h=66){
-    const p=s.parts[index-1],shape=sheetPath(p)
+    const p=s.parts[index-1],shape=trayShape(p)
     const box=bounds(shape),k=Math.min(w/box.w,h/box.h)
-    let drawing=`<path data-part="${p.name}" transform="scale(${k}) translate(${-box.cx} ${box.cy})" d="${pathData(shape)}" fill="#edcc94" fill-rule="evenodd" stroke-width="${1.4/k}"/>`
+    const safeName=p.name.replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;')
+    let drawing=`<path data-part="${safeName}" transform="scale(${k}) translate(${-box.cx} ${box.cy})" d="${pathData(shape)}" fill="#edcc94" fill-rule="evenodd" stroke-width="${1.4/k}"/>`
     for(let i=0;i<tier;i++)drawing+=dot((i-(tier-1)/2)*9,-44)
     if(installed.has(p.name)){
       drawing+=group(w/2-4,28,'<g class="checked" stroke="#fff2cf"><circle r="11" fill="#925323"/>'+path('M-5 0l4 4 7-8')+'</g>')
@@ -523,7 +564,15 @@ function renderManual(){
   }
   const rule='<path d="M10 222H350M10 300H350" stroke="#a47444" opacity=".55" stroke-dasharray="3 5" stroke-width="1.5"/>'
   let flow
-  if(s.id===1){
+  if(cartridge){
+    const cols=Math.min(4,Math.max(1,Math.ceil(s.parts.length/2)))
+    const rows=Math.ceil(s.parts.length/cols),dx=350/cols,dy=210/rows
+    flow=s.parts.map((p,i)=>{
+      const x=5+dx*(i%cols+.5),y=5+dy*(Math.floor(i/cols)+.5)
+      return part(i+1,x,y,Math.min(5,p.requires.length+1),Math.min(74,dx*.64),Math.min(73,dy*.68))+
+        (i%cols!==cols-1&&i+1<s.parts.length?arrow(x+dx/2,y):'')
+    }).join('')
+  }else if(s.id===1){
     const saddle=path('M-33 5l32-13L33 4 1 18zM-33 5v9L1 27l32-14V4M1 18v9M-18 4l7-3 7 3-7 3zM5 5l7-3 7 3-7 3zM-11-27v20m-5-5 5 5 5-5M12-27v20m-5-5 5 5 5-5')
     flow=part(1,54,110,1,92,70)+arrow(119,110)+group(179,110,saddle)+arrow(240,110)+icon('wheel',302,110,78)+group(302,110,path('M-32 12A34 34 0 1 1 31 15m-9-4 9 4 4-10'))
   }else if(s.id===2){
@@ -556,18 +605,40 @@ function toggleManual(){
   sound('tick')
 }
 guide.onclick=$('#manualClose').onclick=toggleManual
+async function loadStage(n){
+  if(legacyMode){start(n);return}
+  const idx=clamp(Math.round(n),1,CAMPAIGN.length)
+  const pid=singleId??CAMPAIGN[idx-1]
+  const seq=++loadSeq
+  const c=await fetchCartridge(pid)
+  if(seq!==loadSeq)return
+  cartridge=c
+  activeStage=singleId?1:idx
+  start(activeStage)
+}
 manual.onclick=e=>{if(e.target===manual)toggleManual()}
-$('#play').onclick=()=>{sound('tick');start(s.id%3+1)}
-levels.forEach((b,i)=>b.onclick=()=>{sound('tick');start(i+1)})
+$('#play').onclick=()=>{sound('tick');loadStage(legacyMode?s.id%3+1:singleId?1:activeStage%CAMPAIGN.length+1)}
+levels.forEach((b,i)=>b.onclick=()=>{sound('tick');loadStage(i+1)})
 window.addEventListener('resize',resize)
 window.addEventListener('contextmenu',e=>e.preventDefault())
 start(1)
 requestAnimationFrame(frame)
 window.__KINETIC_TEST__={
-  state:()=>({stage:s.id,zoom,zoomGoal,target:targetJoint?.name??null,manualOpen:!manual.hidden,held:parked?project(hoverPos):null,lastDrop,yaw,elev,split,tip,parked,gesture:gesture?.kind,grip:project(pos(s.solids.find(o=>o.name==="handle4").pose(angle))),installed:[...installed],complete:installed.size===s.parts.length,selected:selected?.name,angle,speed,busy:!!animation,
+  state:()=>({stage:legacyMode?s.id:activeStage,stageId:s.id,campaign:CAMPAIGN,zoom,zoomGoal,target:targetJoint?.name??null,manualOpen:!manual.hidden,held:parked?project(hoverPos):null,lastDrop,yaw,elev,split,tip,parked,gesture:gesture?.kind,grip:cartridge?null:project(pos(s.solids.find(o=>o.name==="handle4").pose(angle))),installed:[...installed],complete:installed.size===s.parts.length,selected:selected?.name,angle,speed,busy:!!animation,
     parts:s.parts.map(p=>({name:p.name,turn:p.turn,placedTurn:p.placedTurn,sym:p.sym,part:tray(p),socket:socket(p)}))}),
+  loadStage,
   drop(name,q){selected=s.parts.find(p=>p.name===name);return attempt(selected,q??socket(selected))},
   rotate,crank(a){speed=0;turn(a);place()},
-  transforms:()=>Object.fromEntries(s.solids.filter(o=>o.mesh.visible).map(o=>[o.name,o.mesh.matrix.toArray()])),
+  transforms:()=>Object.fromEntries(s.solids.filter(o=>o.mesh.visible).map(o=>[o.name,(o.batched?o.pose(angle):o.mesh.matrix).toArray()])),
+  metrics:()=>({calls:renderer.info.render.calls,triangles:renderer.info.render.triangles}),
+  view(y,e,detail=false){
+    yaw=y;elev=e
+    if(cartridge){
+      const c=s.blueprint.camera,d=detail?c.detail:null
+      s.focus=d?.focus??c.focus;s.view=d?.width??c.view;s.height=d?.height??c.height
+      focus=V(...s.focus);zoomGoal=zoom=1
+    }
+    updateCamera()
+  },
   macro(){macro=true;main.classList.add('macro');yaw=.66;elev=.49;resize()}
 }
