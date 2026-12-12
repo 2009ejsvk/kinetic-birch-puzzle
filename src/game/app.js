@@ -59,11 +59,13 @@ function start(id){
   ui();resize();place()
 }
 function ui(){
+  const remaining=s.parts.filter(p=>!installed.has(p.name))
   for(const p of s.parts){
     p.partEl.style.display=installed.has(p.name)||p===selected?'none':''
   }
   levels.forEach((b,i)=>{b.classList.toggle('active',i+1===s.id);b.classList.toggle('done',completed.has(i+1))})
   $('#play').hidden=installed.size!==s.parts.length
+  $('#pick').hidden=!!animation?.ok||!!animation?.returning||remaining.length===0|| (!!selected&&remaining.length<=1)
   $('#putback').hidden=$('#rotate').hidden=!selected||!!animation?.ok||!!animation?.returning
   $('#rotate').classList.toggle('hint',!!selected?.hint)
   reticle.hidden=gesture?.kind!=='lift'
@@ -107,15 +109,22 @@ function fitting(p,q){
 }
 function reach(start,q,origin){
   const dx=q.x-start.x,dy=q.y-start.y
-  return {x:clamp((origin?.x??start.x)+dx*1.15,24,width-24),
-    y:clamp((origin?origin.y+dy:q.y-52)+Math.min(0,dy)*1.15,36,height-30)}
+  return {x:clamp((origin?.x??start.x)+dx*1.65,24,width-24),
+    y:clamp((origin?origin.y+dy:q.y-60)+Math.min(0,dy)*1.5,36,height-30)}
+}
+function liftPart(p){
+  if(selected)selected.hint=false
+  selected=p;selected.partEl.classList.remove('ready')
+  speed=0;park();sound('punch')
 }
 function park(){
   // Keep the whole silhouette clear of the buttons, even for an asymmetric wing.
   const m=seated(selected,angle,selected.turn),anchor=project(pos(m))
   const points=selected.profile.outer.map(([x,y])=>project(V(x,y,0).applyMatrix4(m)))
   const xs=points.map(v=>v.x-anchor.x),ys=points.map(v=>v.y-anchor.y)
-  tip={x:clamp(width*.35,18-Math.min(...xs),width-18-Math.max(...xs)),
+  const left=main.classList.contains('left-hand')
+  const ratio=width>=520?(left?.56:.44):(left?.65:.35)
+  tip={x:clamp(width*ratio,18-Math.min(...xs),width-18-Math.max(...xs)),
     y:split-86-Math.max(...ys)}
   parked=true
 }
@@ -134,8 +143,8 @@ function loose(p,q){
   const m=seated(p,angle,p.turn)
   const location=screen(q.x,q.y,pos(m)).addScaledVector(camera.getWorldDirection(V()),-liftDistance)
   const {joint,d}=nearest(q)
-  if(!parked&&d<54){
-    const u=clamp((54-d)/30,0,1)
+  if(!parked&&d<58){
+    const u=clamp((58-d)/30,0,1)
     const above=pos(joint.pose(angle)).add(glide(joint,angle).setLength(9))
     location.lerp(above,u*u*(3-2*u))
   }
@@ -342,10 +351,7 @@ main.addEventListener('pointerup',e=>{
     else if(!parked)attempt(selected,tip)
     else if(!g.direct){
       const other=pick(q)
-      if(other&&other!==selected){
-        selected.hint=false
-        selected=other;selected.partEl.classList.remove('ready');park();sound('punch')
-      }
+      if(other&&other!==selected)liftPart(other)
     }
   }
   if(g.kind==='orbit'&&!g.moved&&selected){parked=false;attempt(selected,q)}
@@ -358,6 +364,19 @@ main.addEventListener('pointercancel',e=>{
   gesture=null;ui()
 })
 $('#sound').onclick=e=>e.currentTarget.classList.toggle('off',!toggle())
+$('#hand').onclick=()=>{
+  main.classList.toggle('left-hand')
+  if(parked)park()
+  sound('tick');dirty=true
+}
+$('#pick').onclick=()=>{
+  if(animation||gesture)return
+  const remaining=s.parts.filter(p=>!installed.has(p.name))
+  if(!remaining.length)return
+  liftPart(selected?remaining[(remaining.indexOf(selected)+1)%remaining.length]:
+    remaining.find(p=>allowed(p,installed))??remaining[0])
+  ui()
+}
 $('#rotate').onclick=rotate
 $('#putback').onclick=()=>{if(selected&&!animation&&!gesture)attempt(selected,tip,true)}
 $('#reset').onclick=()=>{yaw=s.yaw;elev=s.elev;updateCamera();sound('tick')}
