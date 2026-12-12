@@ -45,11 +45,107 @@ try{
     const {width,height}=page.viewportSize()
     const sheet=await page.locator('#sheet').boundingBox()
     const fret=await page.locator('#fret').boundingBox()
-    assert.ok(sheet.y+sheet.height<=height-(width===690?12:10),JSON.stringify(sheet))
+    const dock=await page.locator('#dock').boundingBox()
+    assert.equal(sheet.y+sheet.height+16,dock.y)
+    assert.deepEqual(dock,{x:sheet.x,y:height-54,width:sheet.width,height:44})
     assert.deepEqual(fret,{x:sheet.x+6,y:sheet.y+6,width:sheet.width-12,height:sheet.height-12})
-    assert.equal(await page.locator('#hand').isVisible(),width===690)
+    if(width===690)assert.equal(sheet.width,420)
+    assert.ok(await page.locator('#hand').isVisible())
     await blank()
     return sheet
+  }
+  async function checkAllButtonsReachable(){
+    const {width,height}=page.viewportSize()
+    const left=await page.locator('main.left-hand').count()>0
+    const buttons=await page.locator('button:visible').evaluateAll(list=>list.map(b=>{
+      const {x,y,width,height}=b.getBoundingClientRect()
+      return {id:b.id||b.getAttribute('aria-label'),x,y,width,height,dock:!!b.closest('#dock')}
+    }))
+    const s=await state()
+    assert.equal(buttons.filter(b=>b.dock).length,8)
+    const controls=s.complete?['play','wheel']:!s.selected?['pick','wheel']:
+      s.parts.length-s.installed.length===1?['putback','rotate','seat']:['putback','pick','target','rotate','seat']
+    if(s.manualOpen)controls.push('manualClose')
+    assert.deepEqual(buttons.filter(b=>!b.dock).map(b=>b.id),controls)
+    for(const b of buttons){
+      const detail=JSON.stringify({width,height,left,b})
+      assert.ok(b.y>=height*(b.dock ? .50 : .48)&&b.y+b.height<=height,detail)
+      assert.ok(b.x>=0&&b.x+b.width<=width,detail)
+      if(width===690)assert.ok(b.y>=415&&(left?b.x+b.width<=432:b.x>=258),detail)
+    }
+    const x=Math.min(...buttons.map(b=>b.x)),right=Math.max(...buttons.map(b=>b.x+b.width))
+    const y=Math.min(...buttons.map(b=>b.y)),bottom=Math.max(...buttons.map(b=>b.y+b.height))
+    const dock=buttons.filter(b=>b.dock)
+    assert.ok(Math.max(...dock.map(b=>b.x+b.width))-Math.min(...dock.map(b=>b.x))<=330)
+    await blank()
+    return {x,right,y,bottom}
+  }
+  async function checkManual(){
+    const s=await state()
+    assert.ok(s.manualOpen&&await page.locator('#manual').isVisible())
+    assert.equal(await page.locator('#blueprint [data-part]').count(),s.parts.length)
+    assert.equal(await page.locator('#blueprint .checked').count(),s.installed.length)
+    const paths=await page.locator('#blueprint path').count()
+    assert.ok(paths>=10)
+    assert.equal(await page.locator('#blueprint').textContent(),'')
+    await checkAllButtonsReachable()
+    return paths
+  }
+  async function auditHands(){
+    const {width,height}=page.viewportSize()
+    await page.locator('#levels button').nth(1).tap()
+    for(const hand of ['right','left']){
+      const sheet=await checkSheet()
+      if(width===690)assert.equal(sheet.x,hand==='right'?258:12)
+      const idle=await checkAllButtonsReachable()
+      await page.locator('#guide').tap()
+      await checkManual()
+      await page.locator('#guide').tap()
+      assert.ok(!(await state()).manualOpen)
+      await page.locator('#pick').tap()
+      const held=await checkAllButtonsReachable()
+      await page.locator('#guide').tap()
+      await checkManual()
+      const close=await page.locator('#manualClose').boundingBox()
+      await page.locator('#manualClose').tap()
+      assert.ok(await page.locator('#manual').isHidden())
+      await putback()
+      console.log(width+'×'+height,hand,{idle,held,close})
+      await page.locator('#hand').tap()
+    }
+    await page.locator('#levels button').first().tap()
+    await settle()
+  }
+  async function zoomTest(){
+    assert.equal((await state()).zoomGoal,1)
+    for(const goal of [1.55,2.1,1]){
+      await page.locator('#zoom').tap()
+      assert.equal((await state()).zoomGoal,goal)
+      assert.equal(await page.locator('#zoom.active').isVisible(),goal>1.05)
+      if(goal===1.55){
+        await page.waitForFunction(()=>window.__KINETIC_TEST__.state().zoom>1.4)
+        console.log('zoom at 1.55',(await state()).zoom)
+      }
+    }
+    await page.locator('main').dispatchEvent('wheel',{deltaY:-300})
+    const wheel=(await state()).zoomGoal
+    assert.ok(Math.abs(wheel-Math.exp(.36))<1e-6)
+    await page.locator('#reset').tap()
+    assert.equal((await state()).zoomGoal,1)
+    const cdp=await page.context().newCDPSession(page)
+    const send=(type,...xs)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:xs.map((x,id)=>({x,y:135,id}))})
+    const before=await state()
+    await send('touchStart',120,220)
+    await send('touchMove',90,250)
+    await send('touchEnd')
+    const pinch=await state()
+    assert.ok(Math.abs(pinch.zoomGoal-1.6)<.001)
+    assert.equal(pinch.yaw,before.yaw)
+    assert.equal(pinch.gesture,undefined)
+    await cdp.detach()
+    await page.locator('#reset').tap()
+    await page.waitForFunction(()=>window.__KINETIC_TEST__.state().zoom===1)
+    console.log('wheel',wheel,'pinch',pinch.zoomGoal,'reset',(await state()).zoomGoal)
   }
   async function shot(name){
     await settle();await blank()
@@ -76,47 +172,34 @@ try{
     assert.ok(!(await state()).selected)
     assert.ok(!(await transform())[selected])
   }
-  async function drag(name,{reject,mid=false,target=name,miss=0,touch,duringBounce}={}){
+  async function drag(name,{reject,mid=false,target=name,miss=0,duringBounce}={}){
     const before=await state(),p=before.parts.find(p=>p.name===name)
     const {socket}=before.parts.find(p=>p.name===target)
     const held=before.selected===name
-    const {width,height}=page.viewportSize()
-    const start=held?{x:width===690?530:293,y:height*.82}:p.part
-    const origin=held?before.tip:{x:start.x,y:start.y-60}
-    // Invert the two gains independently of the application. The browser
-    // receives only physical thumb coordinates, never an injected drop.
-    const dy=socket.y+miss-origin.y
-    const end={x:start.x+(socket.x-origin.x)/1.65,y:start.y+dy/(dy<0?2.5:1)}
-    const floor=height===915?460:height===830?420:422
-    assert.ok(start.y>=before.split&&end.y>=floor,'thumb out of reach '+JSON.stringify({name,start,end}))
-    if(touch)await touch('touchStart',start)
-    else{
-      await page.mouse.move(start.x,start.y)
-      await page.mouse.down()
-    }
-    assert.equal((await state()).selected,name)
-    if(touch){
-      for(let i=1;i<=6;i++)await touch('touchMove',{x:start.x+(end.x-start.x)*i/6,y:start.y+(end.y-start.y)*i/6})
-      await settle()
-    }else{
-      if(held&&Math.hypot(start.x-end.x,start.y-end.y)<7)await page.mouse.move(start.x+12,start.y)
-      await page.mouse.move(end.x,end.y,{steps:6})
-    }
+    const start=held?before.held:p.part
+    const origin=held?before.tip:{x:start.x,y:start.y-52}
+    const end={x:start.x+(socket.x-origin.x),y:start.y+(socket.y+miss-origin.y)}
+    await page.mouse.move(start.x,start.y)
+    await page.mouse.down()
+    if(held&&Math.hypot(start.x-end.x,start.y-end.y)<7)await page.mouse.move(start.x+12,start.y)
+    await page.mouse.move(end.x,end.y,{steps:6})
     const carry=await state()
+    assert.equal(carry.selected,name)
     assert.equal(carry.gesture,'lift')
     assert.ok(Math.hypot(carry.tip.x-socket.x,carry.tip.y-socket.y-miss)<1,JSON.stringify({name,start,origin,end,socket,tip:carry.tip}))
     assert.ok(await page.locator('#aim').isVisible())
     if(mid){
       await shot('02_stage1_dragging')
     }
-    if(touch)await touch('touchEnd')
-    else await page.mouse.up()
+    await page.mouse.up()
     if(duringBounce)await duringBounce()
     await wait()
     const after=await state()
     assert.equal(after.lastDrop,reject??'fit',name+' on '+target+' '+JSON.stringify(after))
     assert.equal(after.installed.includes(name),!reject,JSON.stringify(after))
-    if(reject){
+    if(reject==='return'){
+      assert.ok(!after.selected&&!(await transform())[name])
+    }else if(reject){
       assert.equal(after.selected,name)
       assert.ok((await transform())[name])
       if(reject==='orientation')assert.ok(await page.locator('#rotate.hint').isVisible())
@@ -173,7 +256,18 @@ try{
     await page.mouse.up()
     const stacked=await state()
     assert.ok(stacked.speed>7.5&&stacked.speed<=15,'stacked speed '+stacked.speed)
-    console.log('390×844 · wheel',{first:first.speed,down:down.angle,held:held.angle,elapsed,stacked:stacked.speed})
+    await page.evaluate(()=>{
+      window.peaks=[]
+      const record=()=>{
+        window.peaks.push(window.__KINETIC_TEST__.state().speed)
+        if(window.peaks.length===3)document.removeEventListener('pointerup',record)
+      }
+      document.addEventListener('pointerup',record)
+    })
+    await page.mouse.click(x,y,{clickCount:3})
+    const peaks=await page.evaluate(()=>window.peaks)
+    assert.equal(peaks.at(-1),15)
+    console.log('390×844 · wheel',{first:first.speed,down:down.angle,held:held.angle,elapsed,stacked:stacked.speed,peaks})
     await crank(0)
     // Crossing the hub must not inject a half-turn.
     await page.mouse.move(x-18,y)
@@ -187,16 +281,16 @@ try{
   async function boardOrbit(corner=false){
     const before=await state(),b=await checkSheet()
     const x=b.x+(corner?24:b.width/2),y=b.y+(corner?b.height-24:b.height/2)
-    assert.ok(y>=before.split&&!before.selected)
+    assert.ok(y>=before.split)
     await page.mouse.move(x,y)
     await page.mouse.down()
     await page.mouse.move(x+80,y,{steps:5})
     const mid=await state()
     assert.equal(mid.gesture,'orbit')
-    assert.ok(!mid.selected&&Math.abs(mid.yaw-before.yaw)>.15)
+    assert.ok(mid.selected===before.selected&&Math.abs(mid.yaw-before.yaw)>.15)
     await page.mouse.up()
-    assert.ok(!(await state()).selected)
-    console.log('390×844 · board orbit',{stage:before.stage,x,y,yaw:before.yaw,to:mid.yaw})
+    assert.equal((await state()).selected,before.selected)
+    console.log(page.viewportSize().width,'· board orbit',{stage:before.stage,x,y,yaw:before.yaw,to:mid.yaw})
     await page.locator('#reset').tap()
     assert.equal((await state()).yaw,before.yaw)
   }
@@ -228,55 +322,38 @@ try{
     await rotateToSeat('P1',0)
   }
   async function tallPhone(){
-    await page.setViewportSize({width:412,height:915})
+    await auditHands()
+    await zoomTest()
+    await page.locator('#pick').tap()
     await settle()
-    await checkSheet()
-    await page.evaluate(()=>{
-      window.thumb=[]
-      for(const type of ['pointerdown','pointermove','pointerup']){
-        document.addEventListener(type,e=>window.thumb.push({type,x:e.clientX,y:e.clientY}),true)
-      }
-    })
-    // Intentionally stop 36px shy of the joint, outside the old snap radius.
-    await drag('P1',{miss:36})
-    const path=await page.evaluate(()=>window.thumb)
-    assert.equal(path.at(-1).type,'pointerup')
-    assert.ok(path.every(q=>q.y>=460))
-    const travel=path.find(q=>q.type==='pointerdown').y-path.at(-1).y
-    assert.ok(travel>0&&travel<=195,'wing travel '+travel)
+    const wing=await state()
+    assert.equal(wing.target,'P1')
+    await boardOrbit(true)
+    await page.locator('#guide').tap()
+    await checkManual()
+    await page.touchscreen.tap(90,98)
+    assert.ok(!(await state()).manualOpen)
+    await page.touchscreen.tap(wing.held.x,wing.held.y)
+    await wait()
+    assert.ok((await state()).complete,'tap on floating part failed')
     await next()
-    const p=(await state()).parts[0]
-    await page.touchscreen.tap(p.part.x,p.part.y)
-    await settle()
-    const held=await state()
-    assert.equal(held.selected,'P1')
-    assert.ok(held.parked&&held.tip.y<held.split&&(await transform()).P1)
-    assert.ok(await page.locator('#fret .part').first().isHidden())
-    const p2=(await state()).parts.find(p=>p.name==='P2')
-    await page.touchscreen.tap(p2.part.x,p2.part.y)
-    await settle()
-    assert.equal((await state()).selected,'P2')
-    assert.equal((await state()).parked,true)
-    await page.touchscreen.tap(p.part.x,p.part.y)
-    await settle()
-    assert.equal((await state()).selected,'P1')
-    assert.equal((await state()).parked,true)
-    for(const id of ['putback','pick','rotate','wheel']){
-      const b=await page.locator('#'+id).boundingBox()
-      assert.ok(b.width>=48&&b.width<=60&&b.y>=460&&b.y+b.height<held.split)
-      if(id!=='putback')assert.ok(b.x+b.width/2>=206)
+    const [p,p2]=(await state()).parts
+    for(const other of [p,p2,p]){
+      await page.touchscreen.tap(other.part.x,other.part.y)
+      await settle()
+      const held=await state()
+      assert.equal(held.selected,other.name)
+      assert.ok(held.parked&&held.tip.y<held.split&&(await transform())[other.name])
     }
-    await drag('P1',{reject:'orientation'})
-    const seated=await rotateToSeat('P1',0)
-    assert.equal(seated.parts[0].turn,0)
-    assert.deepEqual(seated.installed,['P1'])
+    await page.touchscreen.tap(p.socket.x,p.socket.y)
+    await wait()
+    assert.equal((await state()).lastDrop,'orientation')
+    await rotateToSeat('P1',0)
     for(const name of ['P2','P3','P4'])await drag(name)
     await next()
     for(const name of ['P1','P2','P6','P3','P4','P5','P7'])await drag(name)
     assert.ok((await state()).complete)
-    const minY=await page.evaluate(()=>Math.min(...window.thumb.map(p=>p.y)))
-    assert.ok(minY>=460,'top-half pointer at '+minY)
-    console.log('412×915 · all stages · shortest pointer y',minY,'· wing travel',travel,'· tap, steer, rotate, auto-seat')
+    console.log('412×915 · floating tap, sheet switch, socket tap, direct assembly')
   }
   async function resetViewport(width,height){
     await page.setViewportSize({width,height})
@@ -287,72 +364,112 @@ try{
   }
   async function foldPhone(){
     await resetViewport(690,830)
-    assert.equal((await page.locator('main').boundingBox()).width,690)
-    const hand=page.locator('#hand'),pick=page.locator('#pick')
-    const rightDock=async()=>{
-      const b=await checkSheet()
-      assert.ok(b.width<=425&&b.x+b.width>=660)
-      assert.ok((await page.locator('#wheel').boundingBox()).x>=600)
-      return b
-    }
-    const sheet=await rightDock()
-    await pick.tap()
-    const rightTip=(await state()).tip
-    await hand.tap()
-    assert.ok(await page.locator('main.left-hand').isVisible())
-    assert.ok((await checkSheet()).x<=24)
-    assert.ok((await page.locator('#wheel').boundingBox()).x<=24)
-    assert.ok((await state()).tip.x>rightTip.x)
-    await hand.tap()
-    assert.deepEqual(await rightDock(),sheet)
-    await putback()
+    await auditHands()
+    const sheet=await checkSheet()
     const cdp=await page.context().newCDPSession(page)
-    const touch=(type,point)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:point?[point]:[]})
+    async function tap(id){
+      const b=await page.locator('#'+id).boundingBox()
+      assert.ok(b,'missing '+id)
+      const point={x:b.x+b.width/2,y:b.y+b.height/2}
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]})
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
+      await blank()
+    }
     await page.evaluate(()=>{
       window.foldThumb=[]
       for(const type of ['pointerdown','pointermove','pointerup','pointercancel']){
-        document.addEventListener(type,e=>window.foldThumb.push({type,x:e.clientX,y:e.clientY,pointer:e.pointerType}),true)
+        document.addEventListener(type,e=>window.foldThumb.push({type,x:e.clientX,y:e.clientY,pointer:e.pointerType,id:e.target.closest('button')?.id}),true)
       }
     })
-    async function lift(name){
-      await pick.tap()
-      await settle()
+    async function select(name){
+      const before=await state()
+      for(let i=0;i<before.parts.length;i++){
+        await tap('pick')
+        const s=await state()
+        assert.ok(s.parked)
+        if(s.selected===name){
+          await checkAllButtonsReachable()
+          return
+        }
+      }
+      assert.fail('could not select '+name)
+    }
+    async function aim(name){
       const s=await state()
-      assert.equal(s.selected,name)
-      assert.ok(s.parked)
-      assert.equal(await pick.isVisible(),s.parts.length-s.installed.length>1)
-      await blank()
+      const open=s.parts.filter(p=>!s.installed.includes(p.name)).sort((a,b)=>a.socket.x-b.socket.x||a.socket.y-b.socket.y)
+      let index=open.findIndex(o=>o.name===s.target)
+      assert.ok(index>=0)
+      while(open[index].name!==name){
+        await tap('target')
+        index=(index+1)%open.length
+        const current=await state()
+        assert.equal(current.target,open[index].name)
+        assert.deepEqual(current.tip,open[index].socket)
+      }
     }
-    await lift('P1')
-    await drag('P1',{touch})
-    await next()
+    async function seat(name,reject){
+      await tap('seat')
+      await wait()
+      const s=await state()
+      assert.equal(s.lastDrop,reject??'fit',JSON.stringify(s))
+      assert.equal(s.installed.includes(name),!reject)
+      if(reject)assert.ok(s.selected===name&&s.parked)
+      else await checkAllButtonsReachable()
+    }
+    async function autoSeat(name,turn){
+      await seat(name,'orientation')
+      assert.ok(await page.locator('#rotate.hint').isVisible())
+      await tap('rotate')
+      await wait()
+      const s=await state()
+      assert.equal(s.lastDrop,'fit')
+      assert.equal(s.parts.find(p=>p.name===name).placedTurn,turn)
+      assert.ok(s.installed.includes(name)&&!s.selected)
+    }
+    await select('P1')
+    await seat('P1')
+    await tap('play')
     assert.equal((await state()).stage,2)
-    await rightDock()
-    await lift('P1')
+    await select('P1')
+    assert.notEqual((await state()).target,'P1')
     await shot('09_fold_stage2')
-    for(const name of ['P2','P3','P4','P1'])await lift(name)
-    await rotate()
-    assert.equal((await state()).parts[0].turn,0)
-    await drag('P1',{touch})
+    await tap('guide')
+    console.log('manual paths',await checkManual(),'· zero text')
+    await shot('10_manual_stage2')
+    await tap('manualClose')
+    assert.ok(await page.locator('#manual').isHidden())
+    await seat('P1','socket')
+    await aim('P1')
+    await autoSeat('P1',0)
+    await tap('guide')
+    await checkManual()
+    await tap('manualClose')
     for(const name of ['P2','P3','P4']){
-      await lift(name)
-      await drag(name,{touch})
+      await select(name)
+      if(name==='P2')await seat(name,'socket')
+      await aim(name)
+      await seat(name)
     }
-    await next()
+    await tap('play')
     assert.equal((await state()).stage,3)
-    await rightDock()
+    await tap('guide')
+    await checkManual()
+    await tap('manualClose')
     for(const name of ['P1','P2','P6','P3','P4','P5','P7']){
-      if(name==='P6')for(const part of ['P3','P4','P5'])await lift(part)
-      await lift(name)
-      await drag(name,{touch})
+      await select(name)
+      await aim(name)
+      if(name==='P5'){
+        await tap('rotate')
+        assert.equal((await state()).parts[4].turn,1)
+        await autoSeat(name,2)
+        assert.ok(Math.abs((await transform()).P5[0]+1)<1e-6)
+      }else await seat(name)
     }
     assert.ok((await state()).complete)
-    assert.ok(await pick.isHidden())
     const path=await page.evaluate(()=>window.foldThumb)
-    assert.ok(path.filter(p=>p.type==='pointermove').length>=12)
-    assert.ok(path.every(p=>p.pointer==='touch'&&p.type!=='pointercancel'))
+    assert.ok(path.length>=48&&path.every(p=>p.pointer==='touch'&&p.id&&p.type!=='pointercancel'))
     const minX=Math.min(...path.map(p=>p.x)),minY=Math.min(...path.map(p=>p.y))
-    assert.ok(minX>=345&&minY>=420,JSON.stringify({minX,minY}))
+    assert.ok(minX>=258&&minY>=415,JSON.stringify({minX,minY}))
     console.log('690×830 · all stages · minX',minX,'· minY',minY,'· touch events',path.length,'· sheet',sheet)
     await cdp.detach()
   }
@@ -360,6 +477,7 @@ try{
   await resetViewport(412,915)
   await tallPhone()
   await resetViewport(390,844)
+  await auditHands()
   await rapidRotation()
   await resetViewport(390,844)
   await shot('01_stage1_initial')
@@ -379,10 +497,10 @@ try{
     const before=await state()
     assert.equal(before.selected,'P1')
     assert.equal(before.parked,true)
-    await page.mouse.move(before.tip.x,before.tip.y)
+    await page.mouse.move(before.held.x,before.held.y)
     await page.mouse.down()
     assert.equal((await state()).gesture,'lift')
-    await page.mouse.move(before.tip.x+18,before.tip.y-18,{steps:3})
+    await page.mouse.move(before.held.x+18,before.held.y-18,{steps:3})
     const mid=await state()
     assert.equal(mid.yaw,before.yaw)
     assert.equal(mid.elev,before.elev)
@@ -394,7 +512,10 @@ try{
   await putback()
   await drag('P2')
   await drag('P3')
-  await drag('P4',{target:'P3',reject:'socket'})
+  // Occupied joinery is no longer a target. A distant drop returns to the
+  // sheet, while the wrong open joint keeps the piece in hand.
+  await drag('P4',{target:'P3',reject:'return'})
+  await drag('P4',{target:'P1',reject:'socket'})
   await putback()
   await drag('P4')
   const disconnected=await transform()
@@ -413,7 +534,7 @@ try{
   await drag('P5',{reject:'order'})
   await putback()
   for(const name of ['P1','P2','P6','P3'])await drag(name)
-  await drag('P4',{target:'P3',reject:'socket'})
+  await drag('P4',{target:'P5',reject:'socket'})
   await putback()
   await drag('P4')
   const free=(await transform()).P4
@@ -431,8 +552,6 @@ try{
   const halfTurn=(await transform()).P5[0]
   assert.ok(Math.abs(halfTurn+1)<1e-6,'seated half-turn was discarded')
   console.log('390×844 · P5 matrix[0]',halfTurn)
-  await drag('P7',{target:'P5',reject:'socket'})
-  await putback()
   await drag('P7')
   await motion('input-wheel','crown-wheel','P3','P4','P5','P7')
   assert.ok((await state()).complete)
@@ -442,6 +561,9 @@ try{
   await settle()
   assert.equal((await page.locator('main').boundingBox()).width,480)
   await checkSheet()
+  await page.locator('#guide').tap()
+  await checkManual()
+  await page.locator('#manualClose').tap()
   await page.evaluate(()=>window.__KINETIC_TEST__.macro())
   assert.equal((await page.locator('main').boundingBox()).width,1280)
   assert.ok(await page.locator('#hand').isHidden())

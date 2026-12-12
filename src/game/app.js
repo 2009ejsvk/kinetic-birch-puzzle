@@ -11,7 +11,9 @@ const {renderer,camera,populate,lightJoints,url,draw,burst,dust}=studio(main)
 const reticle=$('#aim')
 const V=(...a)=>new Vector3(...a),pos=m=>V().setFromMatrixPosition(m)
 const clamp=(v,l,h)=>Math.max(l,Math.min(h,v))
-const completed=new Set()
+const completed=new Set(),pointers=new Map()
+const manual=$('#manual'),guide=$('#guide')
+let targetJoint,hoverPos,focus,zoom=1,zoomGoal=1,pinch
 let s,installed,selected,gesture,animation,yaw,elev,angle,speed,width,height,split,scale,macro=false
 let lastDrop,tip,parked,dirty=true,last=0,tickTime=0
 function resize(){
@@ -20,13 +22,13 @@ function resize(){
   updateCamera()
 }
 function updateCamera(){
-  scale=macro?Math.min(width/145,height/149):Math.min(width/s.view,(split-114)/119)
-  const center=macro?height*.5:split*.494
+  scale=macro?Math.min(width/145,height/149):zoom*Math.min(width/s.view,(split-76)/119)
+  const center=macro?height*.5:(split-64)*.5
   Object.assign(camera,{left:-width/(2*scale),right:width/(2*scale),top:center/scale,bottom:(center-height)/scale})
-  const target=V(...s.focus)
+  const target=focus
   camera.position.copy(target).addScaledVector(V(Math.sin(yaw)*Math.cos(elev),Math.sin(elev),Math.cos(yaw)*Math.cos(elev)),425)
   camera.lookAt(target);camera.updateProjectionMatrix();camera.updateMatrixWorld()
-  if(parked)park()
+  if(parked)tip=socket(targetJoint)
   dirty=true
 }
 function project(v){
@@ -39,7 +41,8 @@ function screen(x,y,v){
 function start(id){
   s=stage(id);installed=new Set();s.driveState.installed=installed;lastDrop=null;angle=speed=0;selected=gesture=animation=null
   yaw=s.yaw;elev=s.elev;dust.visible=false
-  tip=null;parked=false
+  tip=targetJoint=hoverPos=pinch=null;parked=false
+  zoom=zoomGoal=1;focus=V(...s.focus);pointers.clear()
   populate(s.solids,s.id)
   const [w,h]=s.sheet
   fret.setAttribute('viewBox','0 0 '+w+' '+h)
@@ -66,23 +69,33 @@ function ui(){
     p.partEl.style.display=installed.has(p.name)||p===selected?'none':''
   }
   levels.forEach((b,i)=>{b.classList.toggle('active',i+1===s.id);b.classList.toggle('done',completed.has(i+1))})
-  $('#play').hidden=installed.size!==s.parts.length
-  $('#pick').hidden=!!animation?.ok||!!animation?.returning||remaining.length===0|| (!!selected&&remaining.length<=1)
-  $('#putback').hidden=$('#rotate').hidden=!selected||!!animation?.ok||!!animation?.returning
+  const busy=animation?.ok||animation?.returning
+  $('#controls').classList.toggle('holding',!!selected)
+  $('#play').hidden=remaining.length!==0
+  $('#wheel').hidden=!!selected
+  $('#pick').hidden=!!busy||remaining.length===0|| (!!selected&&remaining.length<=1)
+  $('#target').hidden=!selected||!!busy||remaining.length<=1
+  $('#putback').hidden=$('#rotate').hidden=$('#seat').hidden=!selected||!!busy
   $('#rotate').classList.toggle('hint',!!selected?.hint)
-  reticle.hidden=gesture?.kind!=='lift'
+  $('#zoom').classList.toggle('active',zoomGoal>1.05)
+  const carrying=gesture?.kind==='lift'&&gesture.moved
+  main.classList.toggle('carrying',!!carrying||!!animation?.returning)
+  reticle.hidden=!selected||!!busy
+  reticle.classList.toggle('joint',parked)
+  if(!manual.hidden)renderManual()
   dirty=true
 }
+function canHandle(){
+  if(gesture||pinch||animation?.ok||animation?.returning||!manual.hidden)return false
+  if(animation){animation=null;dirty=true} // Interrupt a rejection bounce.
+  return true
+}
 function rotate(){
-  if(!selected||gesture||animation?.ok||animation?.returning)return
-  animation=null // A rejection bounce can be interrupted by the next turn.
+  if(!selected||!canHandle())return
   selected.turn=(selected.turn+1)%4
   selected.turnGoal++
-  const fit=parked?null:fitting(selected,tip)
-  selected.hint=fit==='orientation'
-  if(parked)park()
   sound('tick')
-  if(fit==='fit')attempt(selected,tip)
+  if(selected.hint&&fitting(selected,tip)==='fit')attempt(selected,tip)
   else ui()
 }
 function point(e){
@@ -113,7 +126,7 @@ function pick(q){
   const local=(x,y)=>({x:m.a*x+m.c*y+m.e,y:m.b*x+m.d*y+m.f})
   let best=Infinity,center=Infinity,choice=null
   for(const p of s.parts){
-    if(installed.has(p.name))continue
+    if(installed.has(p.name)||p===selected)continue
     // Mirror pathData's CAD-to-SVG Y flip. Bores and slots stay tappable.
     const ring=p.contour.map(([x,y])=>local(x,-y)),hit={}
     if(!hitContour(q,ring,18,hit))continue
@@ -124,37 +137,40 @@ function pick(q){
   }
   return choice
 }
+function openSockets(){
+  return s.parts.filter(p=>!installed.has(p.name)).sort((a,b)=>socket(a).x-socket(b).x||socket(a).y-socket(b).y)
+}
 function fitting(p,q){
-  const d=dist(q,socket(p))
-  if(d>clamp(scale*16,44,58)||s.parts.some(other=>other!==p&&dist(q,socket(other))<d))return 'socket'
+  if((parked?targetJoint:nearest(q).joint)!==p||dist(q,socket(p))>(parked?58:clamp(scale*16,44,58)))return 'socket'
   if(!allowed(p,installed))return 'order'
   if(p.turn%(4/p.sym))return 'orientation'
   return 'fit'
 }
-function reach(start,q,origin){
-  const dx=q.x-start.x,dy=q.y-start.y
-  return {x:clamp((origin?.x??start.x)+dx*1.65,24,width-24),
-    y:clamp((origin?origin.y+dy:q.y-60)+Math.min(0,dy)*1.5,36,height-30)}
+function reach(g,q){
+  const x=g.origin?g.origin.x+q.x-g.start.x:q.x
+  const y=g.origin?g.origin.y+q.y-g.start.y:q.y-52
+  return {x:clamp(x,24,width-24),y:clamp(y,36,height-30)}
+}
+function above(joint){
+  return pos(joint.pose(angle)).add(glide(joint,angle).setLength(14))
+}
+function aim(joint){
+  targetJoint=joint;parked=true;tip=socket(joint)
+  selected.hint=false
+  hoverPos??=above(joint)
 }
 function liftPart(p){
   if(selected){
     selected.hint=false
     selected.visTurn=selected.turnGoal=selected.turn
+    selected.partEl.classList.add('ready')
   }
   p.visTurn=p.turnGoal=p.turn
   selected=p;selected.partEl.classList.remove('ready')
-  speed=0;park();sound('punch')
-}
-function park(){
-  // Keep the whole silhouette clear of the buttons, even for an asymmetric wing.
-  const m=seated(selected,angle,selected.turn),anchor=project(pos(m))
-  const points=selected.profile.outer.map(([x,y])=>project(V(x,y,0).applyMatrix4(m)))
-  const xs=points.map(v=>v.x-anchor.x),ys=points.map(v=>v.y-anchor.y)
-  const left=main.classList.contains('left-hand')
-  const ratio=width>=520?(left?.56:.44):(left?.65:.35)
-  tip={x:clamp(width*ratio,18-Math.min(...xs),width-18-Math.max(...xs)),
-    y:split-86-Math.max(...ys)}
-  parked=true
+  const open=openSockets()
+  hoverPos=null
+  aim(open.includes(targetJoint)?targetJoint:open.find(o=>o!==p)??open[0])
+  speed=0;sound('punch');ui()
 }
 function nearest(q){
   let joint,d=Infinity
@@ -166,36 +182,37 @@ function nearest(q){
   return {joint,d}
 }
 function loose(p,q){
-  // Every CAD part's local origin is its joinery datum. Keep that origin on
-  // the pointer ray in free space, then ease onto the nearest approach axis.
   const m=seated(p,angle,p.visTurn)
-  const location=screen(q.x,q.y,pos(m)).addScaledVector(camera.getWorldDirection(V()),-liftDistance)
-  const {joint,d}=nearest(q)
-  if(!parked&&d<58){
-    const u=clamp((58-d)/30,0,1)
-    const above=pos(joint.pose(angle)).add(glide(joint,angle).setLength(9))
-    location.lerp(above,u*u*(3-2*u))
-  }
-  return m.setPosition(location)
+  if(parked)return m.setPosition(hoverPos)
+  // The joinery datum stays on the pointer ray until release.
+  return m.setPosition(screen(q.x,q.y,pos(m)).addScaledVector(camera.getWorldDirection(V()),-liftDistance))
 }
 function attempt(p,q,putback=false){
-  let result=putback?'return':fitting(p,q),path
+  const {joint,d}=nearest(q)
+  const returning=putback||(!parked&&d>clamp(scale*16,44,58))
   const from=loose(p,q)
-  tip=q;parked=false
+  const staging=parked?above(p):pos(from)
+  let result=returning?'return':fitting(p,q),path
+  if(!parked&&!returning){
+    hoverPos=pos(from)
+    aim(joint)
+  }
   // With the output already installed the unladen crank can be at an
   // arbitrary phase. Seat on the nearest input tooth, keeping the driven
   // components stationary throughout the small indexing motion.
   const teeth=s.id===2&&p.name==='P1'&&installed.has('P2')?18:s.id===3&&p.name==='P5'?16:0
   const endAngle=teeth?Math.round(angle*teeth/(2*PI))*2*PI/teeth:angle
+  // A quick second tap can arrive halfway between sockets. Complete the
+  // free hover glide before starting the collision-checked insertion.
   if(result==='fit'){
-    path=approach(s,p,endAngle,installed,pos(from).sub(pos(p.pose(endAngle))))
+    path=approach(s,p,endAngle,installed,staging.clone().sub(pos(p.pose(endAngle))))
     if(!path)result='blocked'
   }
   const ok=result==='fit'
-  const returning=putback||(result==='socket'&&s.parts.every(other=>dist(q,socket(other))>58))
   if(!putback)lastDrop=result
   p.hint=result==='orientation'
-  animation={ok,p,now:performance.now(),result,from,path,startAngle:angle,endAngle,teeth,returning,
+  const glideTime=ok&&parked&&pos(from).distanceTo(staging)>.1?120:0
+  animation={ok,p,now:performance.now(),result,from,path,startAngle:angle,endAngle,teeth,returning,glideTime,staging,
     startTurn:p.visTurn,endTurn:p.turnGoal}
   gesture=null;speed=0
   if(!ok)sound(putback?'tick':'stop')
@@ -210,16 +227,20 @@ function place(){
   }
   $('#wheel svg').style.transform='rotate('+(-angle)+'rad)'
   $('#wheel i').style.transform='rotate('+(-angle)+'rad)'
-  lightJoints(installed,!!selected&&!animation?.returning)
+  lightJoints(installed,!!selected&&!animation?.returning,targetJoint?.name,.55)
 }
 function animate(now){
   const {p,ok,from,returning,result}=animation
-  const t=clamp((now-animation.now)/(ok?355:returning?350:245),0,1)
+  const elapsed=Math.max(0,now-animation.now)
+  const t=clamp((elapsed-animation.glideTime)/(ok?355:returning?350:245),0,1)
   const {path,startAngle,endAngle,teeth,startTurn,endTurn}=animation
   const end=pos(p.pose(endAngle))
   const m=p.mesh.matrix
   p.mesh.visible=true
-  if(ok){
+  if(elapsed<animation.glideTime){
+    const u=clamp(elapsed/animation.glideTime,0,1)
+    m.copy(from).setPosition(pos(from).lerp(animation.staging,1-(1-u)**3))
+  }else if(ok){
     const a=Math.min(1,t/.5),travel=clamp((t-.5)*2,0,1)
     if(teeth){
       angle=startAngle+(endAngle-startAngle)*a
@@ -249,7 +270,7 @@ function animate(now){
     m.copy(from).setPosition(lift)
     const flash=result==='return'?0:Math.max(0,1-t*1.6)
     p.mesh.material[0].emissive.setRGB(.36*flash,.095*flash,0)
-    if(!returning)lightJoints(installed,true,nearest(tip).joint?.name,flash)
+    if(!returning)lightJoints(installed,true,targetJoint.name,.55+.45*flash)
   }
   if(t>=1){
     if(ok){
@@ -259,12 +280,31 @@ function animate(now){
       burst(end,now);sound('snap')
       if(installed.size===s.parts.length){completed.add(s.id);speed=2.5;sound('complete')}
     }
-    if(ok||returning){p.visTurn=p.turnGoal=p.turn;selected=null;tip=null}
+    if(ok||returning){p.visTurn=p.turnGoal=p.turn;selected=tip=hoverPos=null;parked=false;if(ok)targetJoint=null}
     animation=null;ui();place()
   }
 }
 function frame(now){
   const dt=clamp((now-last)/1000,0,.04);last=now
+  const goal=V(...s.focus)
+  if(gesture?.kind==='lift'&&gesture.moved)goal.copy(focus)
+  else if(selected&&targetJoint&&zoom>1.05)goal.lerp(pos(targetJoint.pose(angle)),clamp((zoom-1.05)*2,0,1))
+  if(zoom!==zoomGoal||!focus.equals(goal)){
+    const blend=1-Math.exp(-dt*14)
+    zoom+=(zoomGoal-zoom)*blend
+    if(Math.abs(zoomGoal-zoom)<.001)zoom=zoomGoal
+    focus.lerp(goal,blend)
+    if(focus.distanceToSquared(goal)<.0001)focus.copy(goal)
+    updateCamera()
+  }
+  if(parked&&!animation){
+    const dest=above(targetJoint)
+    if(!hoverPos.equals(dest)){
+      hoverPos.lerp(dest,1-Math.exp(-dt*18))
+      if(hoverPos.distanceToSquared(dest)<.0001)hoverPos.copy(dest)
+      dirty=true
+    }
+  }
   if(Math.abs(speed)>.015&&!animation&&gesture?.kind!=='lift'&&!(gesture?.kind==='wheel'&&gesture.moved)){
     turn(angle+speed*dt);speed*=Math.exp(-dt*.72)
   }
@@ -282,7 +322,7 @@ function frame(now){
       selected.mesh.visible=true
       selected.mesh.matrix.copy(m)
       if(!reticle.hidden){
-        const q=project(pos(m))
+        const q=tip
         reticle.style.transform='translate('+q.x+'px,'+q.y+'px)'
       }
     }
@@ -326,28 +366,41 @@ function pointerAngle(q,g){
   }
   return wheelAngle(q,g.center)
 }
+function setZoom(value){
+  zoomGoal=clamp(value,.8,2.3)
+  $('#zoom').classList.toggle('active',zoomGoal>1.05)
+  dirty=true
+}
+function cancelGesture(){
+  if(gesture?.kind==='lift'&&gesture.moved){
+    hoverPos=null
+    aim(targetJoint)
+  }
+  gesture=null;ui()
+}
 main.addEventListener('pointerdown',e=>{
   unlock()
-  if(animation||gesture)return
-  const q=point(e),wheel=$('#wheel')
+  const wheel=$('#wheel')
+  if(!manual.hidden||e.target.closest('button')&&!wheel.contains(e.target))return
+  const q=point(e)
+  pointers.set(e.pointerId,q)
+  main.setPointerCapture(e.pointerId)
+  if(pointers.size>=2){
+    if(pointers.size===2){
+      cancelGesture()
+      pinch={zoom:zoomGoal,distance:Math.max(1,dist(...pointers.values()))}
+    }
+    return
+  }
+  if(!canHandle())return
   if(wheel.contains(e.target)){
     const b=wheel.getBoundingClientRect(),center=point({clientX:b.left+b.width/2,clientY:b.top+b.height/2})
     gesture={kind:'wheel',center,theta:wheelAngle(q,center),time:e.timeStamp}
-  }else if(e.target.closest('button'))return
-  else if(q.y>=split){
-    const origin=tip
-    if(!selected)selected=pick(q)
-    if(!selected)gesture={kind:'orbit',yaw,elev}
-    else{
-      if(!origin){
-        selected.partEl.classList.remove('ready')
-        tip=reach(q,q)
-        sound('punch')
-      }
-      speed=0;gesture={kind:'lift',origin}
-    }
+  }else if(q.y>=split){
+    const part=pick(q)
+    gesture=part?{kind:'lift',part}:{kind:'orbit',yaw,elev}
   }else if(heldHit(q)){
-    speed=0;gesture={kind:'lift',origin:tip,direct:true}
+    gesture={kind:'lift',origin:tip}
   }else{
     const hit=!selected&&crankHit(q)
     if(hit){
@@ -355,16 +408,28 @@ main.addEventListener('pointerdown',e=>{
     }else gesture={kind:'orbit',yaw,elev}
   }
   Object.assign(gesture,{start:q,id:e.pointerId,moved:false})
-  main.setPointerCapture(e.pointerId);ui()
 })
 main.addEventListener('pointermove',e=>{
+  if(!pointers.has(e.pointerId))return
+  const q=point(e)
+  pointers.set(e.pointerId,q)
+  if(pinch){
+    if(pointers.size===2)setZoom(pinch.zoom*dist(...pointers.values())/pinch.distance)
+    return
+  }
   const g=gesture
   if(!g||g.id!==e.pointerId)return
-  const q=point(e),x=q.x-g.start.x,y=q.y-g.start.y
-  if(Math.hypot(x,y)>6)g.moved=true
+  const x=q.x-g.start.x,y=q.y-g.start.y
+  if(!g.moved&&Math.hypot(x,y)>6){
+    g.moved=true
+    if(g.kind==='lift'){
+      if(g.part)liftPart(g.part)
+      parked=false;selected.hint=false;ui()
+    }
+  }
   if(g.kind==='lift'&&g.moved){
-    parked=false
-    tip=reach(g.start,q,g.origin)
+    tip=reach(g,q)
+    targetJoint=nearest(tip).joint
   }else if(g.kind==='orbit'&&g.moved){
     yaw=g.yaw-x*.009;elev=clamp(g.elev+y*.007,.06,1.3)
     updateCamera()
@@ -378,21 +443,25 @@ main.addEventListener('pointermove',e=>{
   }
   dirty=true
 })
+function releasePointer(e){
+  pointers.delete(e.pointerId)
+  if(!pointers.size)pinch=null
+}
 main.addEventListener('pointerup',e=>{
+  releasePointer(e)
   const g=gesture
   if(!g||g.id!==e.pointerId)return
   const q=point(e)
   gesture=null
   if(g.kind==='lift'){
-    if(g.moved)attempt(selected,reach(g.start,q,g.origin))
-    else if(!g.origin)park()
-    else if(!parked)attempt(selected,tip)
-    else if(!g.direct){
-      const other=pick(q)
-      if(other&&other!==selected)liftPart(other)
-    }
+    if(g.moved)attempt(selected,reach(g,q))
+    else if(g.part)liftPart(g.part)
+    else attempt(selected,tip)
   }
-  if(g.kind==='orbit'&&!g.moved&&selected){parked=false;attempt(selected,q)}
+  if(g.kind==='orbit'&&!g.moved&&selected&&g.start.y<split){
+    const {joint,d}=nearest(q)
+    if(d<=58){aim(joint);attempt(selected,q)}
+  }
   if(g.kind==='wheel'&&!g.moved){
     speed=clamp(Math.max(0,speed)+4.8,4.8,15)
     sound('tick');dirty=true
@@ -400,27 +469,94 @@ main.addEventListener('pointerup',e=>{
   ui()
 })
 main.addEventListener('pointercancel',e=>{
-  if(gesture?.id!==e.pointerId)return
-  if(gesture.kind==='lift')park()
-  gesture=null;ui()
+  releasePointer(e)
+  if(gesture?.id===e.pointerId)cancelGesture()
 })
+main.addEventListener('wheel',e=>{
+  e.preventDefault()
+  if(manual.hidden)setZoom(zoomGoal*Math.exp(-e.deltaY*.0012))
+},{passive:false})
 $('#sound').onclick=e=>e.currentTarget.classList.toggle('off',!toggle())
 $('#hand').onclick=()=>{
   main.classList.toggle('left-hand')
-  if(parked)park()
   sound('tick');dirty=true
 }
 $('#pick').onclick=()=>{
-  if(animation||gesture)return
+  if(!canHandle())return
   const remaining=s.parts.filter(p=>!installed.has(p.name))
   if(!remaining.length)return
   liftPart(selected?remaining[(remaining.indexOf(selected)+1)%remaining.length]:
     remaining.find(p=>allowed(p,installed))??remaining[0])
-  ui()
 }
+$('#target').onclick=()=>{
+  if(!selected||!canHandle())return
+  const open=openSockets()
+  aim(open[(open.indexOf(targetJoint)+1)%open.length])
+  sound('tick');ui()
+}
+$('#seat').onclick=()=>{if(selected&&canHandle())attempt(selected,tip)}
 $('#rotate').onclick=rotate
-$('#putback').onclick=()=>{if(selected&&!animation&&!gesture)attempt(selected,tip,true)}
-$('#reset').onclick=()=>{yaw=s.yaw;elev=s.elev;updateCamera();sound('tick')}
+$('#putback').onclick=()=>{if(selected&&canHandle())attempt(selected,tip,true)}
+$('#zoom').onclick=()=>{setZoom(zoomGoal<1.3?1.55:zoomGoal<1.85?2.1:1);sound('tick')}
+$('#reset').onclick=()=>{yaw=s.yaw;elev=s.elev;setZoom(1);updateCamera();sound('tick')}
+function renderManual(){
+  const blueprint=$('#blueprint')
+  const group=(x,y,content)=>`<g transform="translate(${x} ${y})">${content}</g>`
+  const path=d=>`<path d="${d}"/>`
+  const dot=(x,y,r=3)=>`<circle cx="${x}" cy="${y}" r="${r}" fill="currentColor" stroke="none"/>`
+  const arrow=(x,y)=>group(x,y,path('M-10 0H9M3-6l6 6-6 6'))
+  function icon(id,x,y,size){
+    const svg=$('#'+id+' svg')
+    return `<svg x="${x-size/2}" y="${y-size/2}" width="${size}" height="${size}" viewBox="${svg.getAttribute('viewBox')}">${svg.innerHTML}</svg>`
+  }
+  function part(index,x,y,tier,w=66,h=66){
+    const p=s.parts[index-1],shape=sheetPath(p)
+    const box=bounds(shape),k=Math.min(w/box.w,h/box.h)
+    let drawing=`<path data-part="${p.name}" transform="scale(${k}) translate(${-box.cx} ${box.cy})" d="${pathData(shape)}" fill="#edcc94" fill-rule="evenodd" stroke-width="${1.4/k}"/>`
+    for(let i=0;i<tier;i++)drawing+=dot((i-(tier-1)/2)*9,-44)
+    if(installed.has(p.name)){
+      drawing+=group(w/2-4,28,'<g class="checked" stroke="#fff2cf"><circle r="11" fill="#925323"/>'+path('M-5 0l4 4 7-8')+'</g>')
+    }else if(s.id===2&&index===1){
+      drawing+=group(33,22,'<circle r="14" fill="#fff4d9"/>'+icon('rotate',0,0,25))
+    }
+    return group(x,y,drawing)
+  }
+  const rule='<path d="M10 222H350M10 300H350" stroke="#a47444" opacity=".55" stroke-dasharray="3 5" stroke-width="1.5"/>'
+  let flow
+  if(s.id===1){
+    const saddle=path('M-33 5l32-13L33 4 1 18zM-33 5v9L1 27l32-14V4M1 18v9M-18 4l7-3 7 3-7 3zM5 5l7-3 7 3-7 3zM-11-27v20m-5-5 5 5 5-5M12-27v20m-5-5 5 5 5-5')
+    flow=part(1,54,110,1,92,70)+arrow(119,110)+group(179,110,saddle)+arrow(240,110)+icon('wheel',302,110,78)+group(302,110,path('M-32 12A34 34 0 1 1 31 15m-9-4 9 4 4-10'))
+  }else if(s.id===2){
+    // Enlarge the flat on the shaft so its orientation can be compared
+    // with the bore, even on a narrow phone.
+    const shaft=s.solids.find(o=>o.name==='D-flat').profile
+    const detail='<circle r="30" fill="#ffefd3"/><path d="'+pathData(shaft)+'" transform="scale(6)" fill="#d4954b" stroke-width=".32"/>'
+    flow=part(1,61,60,1,76,76)+part(2,61,166,1)+arrow(120,166)+part(3,180,166,2,65,78)+arrow(239,166)+part(4,300,166,3)
+      +'<path d="M67 57L117 31H160" stroke-dasharray="3 5" stroke-width="1.4"/>'
+      +group(180,60,'<g transform="rotate(90)">'+detail+'</g>')+icon('rotate',239,60,35)+group(300,60,detail)
+  }else{
+    flow=part(1,52,60,1,49,70)+part(2,121,60,1,49,70)+group(86,60,path('M-5 0H5M0-5V5'))+arrow(174,60)+part(6,262,60,2,126,76)
+      +part(3,39,166,1,57)+arrow(85,166)+part(4,132,166,2,53)+arrow(180,166)+part(5,227,166,3,52)+arrow(273,166)+part(7,321,166,4,53,72)
+  }
+  const controls=['pick','target','rotate','seat'].map((id,i)=>{
+    const x=40+i*93
+    return group(x,261,'<circle r="24" fill="'+(i===3?'#e8b16d':'#ffefd3')+'"/>'+icon(id,0,0,34))+(i<3?arrow(x+46,261):'')
+  }).join('')
+  const drag=path('M-35-12h19m-13-6-6 6 6 6m47-6h18m-6-6 6 6-6 6M-5 16l-11-12q-2-6 4-4l6 5v-21q4-7 8 0v11l13 5v14l-4 6H-2z')
+  const orbit=path('M-14-8 0-15 14-8V8L0 15-14 8zM-14-8 0 0 14-8M0 0v15M-20-3C-42 15 42 15 20-3m-1 7 1-7 7 2')
+  blueprint.innerHTML=flow+rule+controls+group(47,336,drag)+arrow(99,336)+group(145,336,orbit)
+    +dot(190,336,2)+icon('zoom',230,336,40)+dot(270,336,2)+icon('wheel',316,336,60)
+}
+function toggleManual(){
+  if(gesture||pinch)return
+  manual.hidden=!manual.hidden
+  guide.setAttribute('aria-expanded',String(!manual.hidden))
+  for(const el of document.querySelectorAll('#controls,#dock > :not(#guide)'))el.inert=!manual.hidden
+  if(!manual.hidden)renderManual()
+  sound('tick')
+}
+guide.onclick=$('#manualClose').onclick=toggleManual
+manual.onclick=e=>{if(e.target===manual)toggleManual()}
 $('#play').onclick=()=>{sound('tick');start(s.id%3+1)}
 levels.forEach((b,i)=>b.onclick=()=>{sound('tick');start(i+1)})
 window.addEventListener('resize',resize)
@@ -428,7 +564,7 @@ window.addEventListener('contextmenu',e=>e.preventDefault())
 start(1)
 requestAnimationFrame(frame)
 window.__KINETIC_TEST__={
-  state:()=>({stage:s.id,lastDrop,yaw,elev,split,tip,parked,gesture:gesture?.kind,grip:project(pos(s.solids.find(o=>o.name==="handle4").pose(angle))),installed:[...installed],complete:installed.size===s.parts.length,selected:selected?.name,angle,speed,busy:!!animation,
+  state:()=>({stage:s.id,zoom,zoomGoal,target:targetJoint?.name??null,manualOpen:!manual.hidden,held:parked?project(hoverPos):null,lastDrop,yaw,elev,split,tip,parked,gesture:gesture?.kind,grip:project(pos(s.solids.find(o=>o.name==="handle4").pose(angle))),installed:[...installed],complete:installed.size===s.parts.length,selected:selected?.name,angle,speed,busy:!!animation,
     parts:s.parts.map(p=>({name:p.name,turn:p.turn,placedTurn:p.placedTurn,sym:p.sym,part:tray(p),socket:socket(p)}))}),
   drop(name,q){selected=s.parts.find(p=>p.name===name);return attempt(selected,q??socket(selected))},
   rotate,crank(a){speed=0;turn(a);place()},
