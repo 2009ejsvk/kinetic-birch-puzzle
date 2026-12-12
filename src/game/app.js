@@ -1,5 +1,5 @@
-import {Vector3,Matrix4,Raycaster,Plane} from 'three'
-import {approach,seated,liftDistance} from '../cad/clearance.js'
+import {Vector3,Raycaster,Plane} from 'three'
+import {approach,seated,glide,liftDistance} from '../cad/clearance.js'
 import {stage,allowed,sheetPath} from '../cad/stages.js'
 import {pathData,bounds,PI} from '../cad/shapes.js'
 import {unlock,toggle,sound} from '../audio/woodAudio.js'
@@ -7,12 +7,13 @@ import {studio} from './studio.js'
 
 const $=q=>document.querySelector(q),main=$('main'),bench=$('#bench'),fret=$('#fret')
 const levels=[...document.querySelectorAll('#levels button')]
-const {renderer,camera,populate,url,draw,burst,dust}=studio(main)
+const {renderer,camera,populate,lightJoints,url,draw,burst,dust}=studio(main)
+const reticle=$('#aim')
 const V=(...a)=>new Vector3(...a),pos=m=>V().setFromMatrixPosition(m)
 const clamp=(v,l,h)=>Math.max(l,Math.min(h,v))
 const completed=new Set()
 let s,installed,selected,gesture,animation,yaw,elev,angle,speed,width,height,split,scale,macro=false
-let lastDrop,dirty=true,last=0,tickTime=0
+let lastDrop,tip,parked,dirty=true,last=0,tickTime=0
 function resize(){
   width=main.clientWidth;height=main.clientHeight;split=bench.clientHeight
   renderer.setSize(width,height)
@@ -25,6 +26,7 @@ function updateCamera(){
   const target=V(...s.focus)
   camera.position.copy(target).addScaledVector(V(Math.sin(yaw)*Math.cos(elev),Math.sin(elev),Math.cos(yaw)*Math.cos(elev)),425)
   camera.lookAt(target);camera.updateProjectionMatrix();camera.updateMatrixWorld()
+  if(parked)park()
   dirty=true
 }
 function project(v){
@@ -37,7 +39,8 @@ function screen(x,y,v){
 function start(id){
   s=stage(id);installed=new Set();s.driveState.installed=installed;lastDrop=null;angle=speed=0;selected=gesture=animation=null
   yaw=s.yaw;elev=s.elev;dust.visible=false
-  populate(s.solids)
+  tip=null;parked=false
+  populate(s.solids,s.id)
   const [w,h]=s.sheet
   fret.setAttribute('viewBox','0 0 '+w+' '+h)
   fret.innerHTML='<defs><filter id="recess" x="-15%" y="-15%" width="130%" height="130%"><feOffset dy="1.3" dx=".5"/><feGaussianBlur stdDeviation=".42"/><feComposite in2="SourceAlpha" operator="arithmetic" k2="-1" k3="1" result="prev"/><feFlood flood-color="#341909"/><feComposite in2="prev" operator="in"/><feComposite in2="SourceGraphic" operator="over"/></filter><pattern id="wood" patternUnits="userSpaceOnUse" width="'+w+'" height="'+h+'"><image href="'+url+'" width="'+w+'" height="'+h+'" preserveAspectRatio="none"/></pattern></defs>'
@@ -50,26 +53,27 @@ function start(id){
       el.style.pointerEvents='none'
       fret.append(el);p[k+'El']=el
     }
+    p.partEl.classList.add('ready')
+    if(id===1)p.partEl.classList.add('wing')
   }
   ui();resize();place()
 }
 function ui(){
   for(const p of s.parts){
-    const held=p===selected&&(gesture?.kind==='lift'||animation)
-    p.partEl.style.display=installed.has(p.name)||held?'none':''
-    p.partEl.classList.toggle('selected',p===selected)
-    const angle=(p.turn-p.step)*-90
-    // Only spin a loose part. Its fixed cut line stays at the punched orientation.
-    p.partEl.setAttribute('transform',p===selected&&angle?'translate('+p.x+' '+p.y+') scale(.88) rotate('+angle+') translate('+(-p.x)+' '+(-p.y)+')':'')
+    p.partEl.style.display=installed.has(p.name)||p===selected?'none':''
   }
   levels.forEach((b,i)=>{b.classList.toggle('active',i+1===s.id);b.classList.toggle('done',completed.has(i+1))})
   $('#play').hidden=installed.size!==s.parts.length
-  $('#rotate').hidden=!selected||!!animation
+  $('#putback').hidden=$('#rotate').hidden=!selected||!!animation?.ok||!!animation?.returning
+  $('#rotate').classList.toggle('hint',!!selected?.hint)
+  reticle.hidden=gesture?.kind!=='lift'
   dirty=true
 }
 function rotate(){
-  if(!selected||animation)return
+  if(!selected||animation||gesture)return
   selected.turn=(selected.turn+1)%4
+  selected.hint=false
+  if(parked)park()
   sound('tick');ui()
 }
 function point(e){
@@ -96,25 +100,51 @@ function pick(q){
 }
 function fitting(p,q){
   const d=dist(q,socket(p))
-  if(d>clamp(scale*7,16,24)||s.parts.some(other=>other!==p&&dist(q,socket(other))<d))return 'socket'
+  if(d>clamp(scale*16,44,58)||s.parts.some(other=>other!==p&&dist(q,socket(other))<d))return 'socket'
   if(!allowed(p,installed))return 'order'
   if(p.turn%(4/p.sym))return 'orientation'
   return 'fit'
 }
-function loose(p,q){
-  const pose=p.pose(angle),anchor=pos(pose)
-  const d=dist(q,socket(p)),t=clamp((d-16)/110,0,1)
-  const {cx,cy}=bounds(p.profile)
-  const m=pose.clone().multiply(new Matrix4().makeRotationZ(p.turn*PI/2))
-  const offset=V(cx,cy,0).applyMatrix4(m).sub(anchor).multiplyScalar(t)
-  const location=screen(q.x,q.y,anchor).sub(offset)
-  // An orthographic lift clears the entire assembly along the viewing ray.
-  m.setPosition(location.addScaledVector(camera.getWorldDirection(V()),-liftDistance))
-  return m
+function reach(start,q,origin){
+  const dx=q.x-start.x,dy=q.y-start.y
+  return {x:clamp((origin?.x??start.x)+dx*1.15,24,width-24),
+    y:clamp((origin?origin.y+dy:q.y-52)+Math.min(0,dy)*1.15,36,height-30)}
 }
-function attempt(p,q){
-  let result=fitting(p,q),path
+function park(){
+  // Keep the whole silhouette clear of the buttons, even for an asymmetric wing.
+  const m=seated(selected,angle,selected.turn),anchor=project(pos(m))
+  const points=selected.profile.outer.map(([x,y])=>project(V(x,y,0).applyMatrix4(m)))
+  const xs=points.map(v=>v.x-anchor.x),ys=points.map(v=>v.y-anchor.y)
+  tip={x:clamp(width*.35,18-Math.min(...xs),width-18-Math.max(...xs)),
+    y:split-86-Math.max(...ys)}
+  parked=true
+}
+function nearest(q){
+  let joint,d=Infinity
+  for(const other of s.parts){
+    if(installed.has(other.name))continue
+    const r=dist(q,socket(other))
+    if(r<d){joint=other;d=r}
+  }
+  return {joint,d}
+}
+function loose(p,q){
+  // Every CAD part's local origin is its joinery datum. Keep that origin on
+  // the pointer ray in free space, then ease onto the nearest approach axis.
+  const m=seated(p,angle,p.turn)
+  const location=screen(q.x,q.y,pos(m)).addScaledVector(camera.getWorldDirection(V()),-liftDistance)
+  const {joint,d}=nearest(q)
+  if(!parked&&d<54){
+    const u=clamp((54-d)/30,0,1)
+    const above=pos(joint.pose(angle)).add(glide(joint,angle).setLength(9))
+    location.lerp(above,u*u*(3-2*u))
+  }
+  return m.setPosition(location)
+}
+function attempt(p,q,putback=false){
+  let result=putback?'return':fitting(p,q),path
   const from=loose(p,q)
+  tip=q;parked=false
   // With the output already installed the unladen crank can be at an
   // arbitrary phase. Seat on the nearest input tooth, keeping the driven
   // components stationary throughout the small indexing motion.
@@ -125,10 +155,12 @@ function attempt(p,q){
     if(!path)result='blocked'
   }
   const ok=result==='fit'
-  lastDrop=result
-  animation={ok,p,q,now:performance.now(),result,from,path,startAngle:angle,endAngle,teeth}
+  const returning=putback||(result==='socket'&&s.parts.every(other=>dist(q,socket(other))>58))
+  if(!putback)lastDrop=result
+  p.hint=result==='orientation'
+  animation={ok,p,now:performance.now(),result,from,path,startAngle:angle,endAngle,teeth,returning}
   gesture=null;speed=0
-  if(!ok)sound('stop')
+  if(!ok)sound(putback?'tick':'stop')
   ui()
   return result
 }
@@ -139,12 +171,12 @@ function place(){
     o.mesh.material[0].emissive.setHex(0)
   }
   $('#wheel svg').style.transform='rotate('+(-angle)+'rad)'
-  $('#wheel i').style.transformOrigin='-9px 26.6px'
   $('#wheel i').style.transform='rotate('+(-angle)+'rad)'
+  lightJoints(installed,!!selected&&!animation?.returning)
 }
 function animate(now){
-  const {p,ok,from,q,result}=animation
-  const t=clamp((now-animation.now)/(ok?355:405),0,1)
+  const {p,ok,from,returning,result}=animation
+  const t=clamp((now-animation.now)/(ok?355:returning?350:245),0,1)
   const {path,startAngle,endAngle,teeth}=animation
   const end=pos(p.pose(endAngle))
   const m=p.mesh.matrix
@@ -166,29 +198,28 @@ function animate(now){
     }
   }else{
     const lift=pos(from)
-    const bounce=Math.sin(Math.min(1,t*1.7)*PI)
-    lift.y+=4.8*bounce
-    if(t>.44){
-      const r=(t-.44)/.56,dest=tray(p),{cx,cy}=bounds(p.profile)
+    const bounce=result==='return'?0:Math.sin(Math.min(1,t*1.45)*PI)
+    lift.addScaledVector(glide(p,angle).normalize(),6*bounce)
+    lift.y+=2.8*bounce
+    if(returning){
+      const r=result==='return'?t:clamp((t-.38)/.62,0,1),dest=tray(p),{cx,cy}=bounds(p.profile)
       const offset=V(cx,cy,0).applyMatrix4(from).sub(pos(from))
       lift.lerp(screen(dest.x,dest.y,lift).sub(offset),r*r*(3-2*r))
     }
     m.copy(from).setPosition(lift)
-    const flash=Math.max(0,1-t*2.15)
+    const flash=result==='return'?0:Math.max(0,1-t*1.6)
     p.mesh.material[0].emissive.setRGB(.36*flash,.095*flash,0)
-    if(result!=='socket'){
-      const lip=s.solids.find(o=>o.name===({1:'saddle-1',2:p.name==='P4'?'finial-socket':'bushing01',3:p.name==='P6'?'P1':'base'})[s.id])
-      lip?.mesh.material[0].emissive.setRGB(.5*flash,.15*flash,0)
-    }
+    if(!returning)lightJoints(installed,true,nearest(tip).joint?.name,flash)
   }
   if(t>=1){
     if(ok){
       if(teeth)s.driveState.index=endAngle
       p.placedTurn=p.turn
-      installed.add(p.name);selected=null
+      installed.add(p.name)
       burst(end,now);sound('snap')
       if(installed.size===s.parts.length){completed.add(s.id);speed=2.5;sound('complete')}
     }
+    if(ok||returning){selected=null;tip=null}
     animation=null;ui();place()
   }
 }
@@ -201,9 +232,14 @@ function frame(now){
     dirty=false
     place()
     if(animation)animate(now)
-    else if(gesture?.kind==='lift'){
-      const p=selected;p.mesh.visible=true
-      p.mesh.matrix.copy(loose(p,gesture.tip))
+    if(!animation&&selected){
+      const m=loose(selected,tip)
+      selected.mesh.visible=true
+      selected.mesh.matrix.copy(m)
+      if(!reticle.hidden){
+        const q=project(pos(m))
+        reticle.style.transform='translate('+q.x+'px,'+q.y+'px)'
+      }
     }
     draw(now)
   }
@@ -231,6 +267,13 @@ function crankHit(q){
   const center=project(pivot.setZ(hit.point.z))
   return {plane,pivot,center}
 }
+function heldHit(q){
+  if(!selected||!selected.mesh.visible)return false
+  selected.mesh.updateMatrixWorld()
+  ray(q)
+  if(raycaster.intersectObject(selected.mesh,false).length>0)return true
+  return dist(q,project(pos(selected.mesh.matrix)))<28
+}
 function pointerAngle(q,g){
   if(g.plane&&Math.abs(ray(q).direction.z)>.14){
     const p=raycaster.ray.intersectPlane(g.plane,V()).sub(g.pivot)
@@ -248,12 +291,19 @@ main.addEventListener('pointerdown',e=>{
     speed=0
   }else if(e.target.closest('button'))return
   else if(q.y>=split){
-    const p=pick(q)
-    if(!p){selected=null;ui();return}
-    selected=p;speed=0;gesture={kind:'lift',tip:{x:q.x,y:q.y-55}}
-    sound('punch')
+    const origin=tip
+    if(!selected){
+      selected=pick(q)
+      if(!selected)return
+      selected.partEl.classList.remove('ready')
+      tip=reach(q,q)
+      sound('punch')
+    }
+    speed=0;gesture={kind:'lift',origin}
+  }else if(heldHit(q)){
+    speed=0;gesture={kind:'lift',origin:tip,direct:true}
   }else{
-    const hit=crankHit(q)
+    const hit=!selected&&crankHit(q)
     if(hit){
       gesture={kind:'wheel',...hit,theta:pointerAngle(q,hit),time:e.timeStamp}
       speed=0
@@ -267,10 +317,9 @@ main.addEventListener('pointermove',e=>{
   if(!g||g.id!==e.pointerId)return
   const q=point(e),x=q.x-g.start.x,y=q.y-g.start.y
   if(Math.hypot(x,y)>6)g.moved=true
-  if(g.kind==='lift'){
-    const r=$('#rotate').getBoundingClientRect(),over=Math.hypot(e.clientX-r.x-r.width/2,e.clientY-r.y-r.height/2)<29
-    if(over&&!g.over)sound('tick')
-    g.over=over;g.tip={x:q.x,y:q.y-55}
+  if(g.kind==='lift'&&g.moved){
+    parked=false
+    tip=reach(g.start,q,g.origin)
   }else if(g.kind==='orbit'&&g.moved){
     yaw=g.yaw-x*.009;elev=clamp(g.elev+y*.007,.06,1.3)
     updateCamera()
@@ -287,15 +336,30 @@ main.addEventListener('pointerup',e=>{
   if(!g||g.id!==e.pointerId)return
   const q=point(e)
   gesture=null
-  if(g.kind==='lift'&&g.over)rotate()
-  if(g.kind==='lift'&&g.moved&&!g.over)attempt(selected,{x:q.x,y:q.y-55})
-  if(g.kind==='orbit'&&!g.moved&&selected)attempt(selected,q)
+  if(g.kind==='lift'){
+    if(g.moved)attempt(selected,reach(g.start,q,g.origin))
+    else if(!g.origin)park()
+    else if(!parked)attempt(selected,tip)
+    else if(!g.direct){
+      const other=pick(q)
+      if(other&&other!==selected){
+        selected.hint=false
+        selected=other;selected.partEl.classList.remove('ready');park();sound('punch')
+      }
+    }
+  }
+  if(g.kind==='orbit'&&!g.moved&&selected){parked=false;attempt(selected,q)}
   if(g.kind==='wheel'&&!g.moved)speed=4.5
   ui()
 })
-main.addEventListener('pointercancel',()=>{gesture=null;ui()})
+main.addEventListener('pointercancel',e=>{
+  if(gesture?.id!==e.pointerId)return
+  if(gesture.kind==='lift')park()
+  gesture=null;ui()
+})
 $('#sound').onclick=e=>e.currentTarget.classList.toggle('off',!toggle())
 $('#rotate').onclick=rotate
+$('#putback').onclick=()=>{if(selected&&!animation&&!gesture)attempt(selected,tip,true)}
 $('#reset').onclick=()=>{yaw=s.yaw;elev=s.elev;updateCamera();sound('tick')}
 $('#play').onclick=()=>{sound('tick');start(s.id%3+1)}
 levels.forEach((b,i)=>b.onclick=()=>{sound('tick');start(i+1)})
@@ -304,7 +368,7 @@ window.addEventListener('contextmenu',e=>e.preventDefault())
 start(1)
 requestAnimationFrame(frame)
 window.__KINETIC_TEST__={
-  state:()=>({stage:s.id,lastDrop,yaw,elev,gesture:gesture?.kind,grip:project(pos(s.solids.find(o=>o.name==="handle4").pose(angle))),installed:[...installed],complete:installed.size===s.parts.length,selected:selected?.name,angle,busy:!!animation,
+  state:()=>({stage:s.id,lastDrop,yaw,elev,split,tip,parked,gesture:gesture?.kind,grip:project(pos(s.solids.find(o=>o.name==="handle4").pose(angle))),installed:[...installed],complete:installed.size===s.parts.length,selected:selected?.name,angle,busy:!!animation,
     parts:s.parts.map(p=>({name:p.name,turn:p.turn,placedTurn:p.placedTurn,sym:p.sym,part:tray(p),socket:socket(p)}))}),
   drop(name,q){selected=s.parts.find(p=>p.name===name);return attempt(selected,q??socket(selected))},
   rotate,crank(a){speed=0;turn(a);place()},

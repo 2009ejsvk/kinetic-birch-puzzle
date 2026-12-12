@@ -100,7 +100,70 @@ export function studio(main){
   const model=new THREE.Group()
   scene.add(model)
   const outline=new THREE.LineBasicMaterial({color:0x5e321d,transparent:true,opacity:.81})
-  function populate(solids){
+  // Trace only existing cut edges. These narrow bands stay on the wood
+  // under orbit and are occluded by the pieces in front of them.
+  const lips=[]
+  function joinery(solids,stage){
+    function mark(part,name,holes,tab=false){
+      const o=solids.find(o=>o.name===name),z=(o.length??THICKNESS)/2
+      const vertices=[]
+      function strip(a,b,c,d){vertices.push(...a,...b,...c,...a,...c,...d)}
+      if(tab){
+        const top=o.profile.outer.filter(([,y])=>y===59)
+        const [a,b]=top
+        strip([...a,z],[...b,z],[...b,-z],[...a,-z])
+        for(const h of [z,-z])strip([...a,h],[...b,h],[b[0],57,h],[a[0],57,h])
+      }else for(const ring of holes?holes.map(i=>o.profile.holes[i]):[o.profile.outer]){
+        const center=new THREE.Vector2()
+        for(const [x,y] of ring.slice(1))center.add(new THREE.Vector2(x,y))
+        center.divideScalar(ring.length-1)
+        const rim=([x,y])=>{
+          const v=new THREE.Vector2(x,y).sub(center)
+          v.setLength(v.length()+(holes ? .56 : -.65)).add(center)
+          return [v.x,v.y,z]
+        }
+        for(let i=1;i<ring.length;i++){
+          const a=ring[i-1],b=ring[i],low=holes?-z:z-1.5
+          strip([...a,z],[...b,z],[...b,low],[...a,low])
+          strip([...a,z],[...b,z],rim(b),rim(a))
+        }
+      }
+      const geometry=new THREE.BufferGeometry()
+      geometry.setAttribute('position',new THREE.Float32BufferAttribute(vertices,3))
+      const band=new THREE.Mesh(geometry,new THREE.MeshBasicMaterial({
+        color:0xffad3d,side:THREE.DoubleSide,transparent:true,depthWrite:false,
+        polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1
+      }))
+      band.visible=false
+      o.mesh.add(band)
+      lips.push({part,band})
+    }
+    if(stage===1)mark('P1','saddle-1',[0,1])
+    if(stage===2){
+      mark('P1','D-flat');mark('P1','bushing01',[0])
+      mark('P2','journal');mark('P2','bushing11',[0])
+      for(const name of ['guide52','guide64','cam-pin'])mark('P3',name)
+      mark('P4','finial-socket',[0,1])
+    }
+    if(stage===3){
+      mark('P1','base',[1,2]);mark('P2','base',[3,4])
+      mark('P3','square');mark('P4','sleeve45')
+      mark('P5','P4',[2])
+      mark('P6','P1',null,true);mark('P6','P2',null,true)
+      mark('P7','planet-socket',[0,1])
+      for(const name of ['turret-pin-1','turret-pin1'])mark('P7',name)
+    }
+  }
+  function lightJoints(installed,held,impact,flash=0){
+    for(const {part,band} of lips){
+      band.visible=held&&!installed.has(part)
+      band.material.opacity=.6+(impact===part ? .4*flash : 0)
+      band.material.color.setHex(impact===part&&flash>.1?0xffdf79:0xffa52b)
+    }
+  }
+  function populate(solids,stage){
+    for(const {band} of lips){band.geometry.dispose();band.material.dispose()}
+    lips.length=0
     for(const m of model.children){m.geometry.dispose();m.children[0]?.geometry.dispose();m.material[0].dispose()}
     model.clear()
     const base=solids.find(o=>o.name==='plinth')
@@ -131,6 +194,7 @@ export function studio(main){
       o.mesh=m
       model.add(m)
     }
+    joinery(solids,stage)
   }
   const dust=new THREE.InstancedMesh(new THREE.BoxGeometry(.56,1.16,.33),face,22)
   dust.frustumCulled=false;dust.visible=false;scene.add(dust)
@@ -148,5 +212,5 @@ export function studio(main){
     }
     renderer.render(scene,camera)
   }
-  return {renderer,camera,populate,url,draw,burst,dust}
+  return {renderer,camera,populate,lightJoints,url,draw,burst,dust}
 }

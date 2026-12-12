@@ -58,23 +58,48 @@ try{
     await page.screenshot({path:'qa/shots/'+name+'.png'})
     console.log(name,...stats.map(Math.round))
   }
-  async function drag(name,{reject,mid=false,target=name}={}){
+  async function putback(){
+    const {selected}=await state()
+    assert.ok(selected)
+    await page.locator('#putback').tap()
+    await wait()
+    assert.ok(!(await state()).selected)
+    assert.ok(!(await transform())[selected])
+  }
+  async function drag(name,{reject,mid=false,target=name,miss=0}={}){
     const before=await state(),p=before.parts.find(p=>p.name===name)
     const {socket}=before.parts.find(p=>p.name===target)
-    const end={x:socket.x,y:socket.y+55}
-    await page.mouse.move(p.part.x,p.part.y)
+    const held=before.selected===name
+    const start=held?{x:293,y:page.viewportSize().height*.82}:p.part
+    const origin=held?before.tip:{x:start.x,y:start.y-52}
+    // Invert the two gains independently of the application. The browser
+    // receives only physical thumb coordinates, never an injected drop.
+    const dy=socket.y+miss-origin.y
+    const end={x:start.x+(socket.x-origin.x)/1.15,y:start.y+dy/(dy<0?2.15:1)}
+    const floor=page.viewportSize().height===915?460:422
+    assert.ok(start.y>=before.split&&end.y>=floor,'thumb out of reach '+JSON.stringify({name,start,end}))
+    await page.mouse.move(start.x,start.y)
     await page.mouse.down()
     assert.equal((await state()).selected,name)
+    if(held&&Math.hypot(start.x-end.x,start.y-end.y)<7)await page.mouse.move(start.x+12,start.y)
+    await page.mouse.move(end.x,end.y,{steps:6})
+    const carry=await state()
+    assert.equal(carry.gesture,'lift')
+    assert.ok(Math.hypot(carry.tip.x-socket.x,carry.tip.y-socket.y-miss)<1)
+    assert.ok(await page.locator('#aim').isVisible())
     if(mid){
-      await page.mouse.move(206,429,{steps:3})
       await shot('02_stage1_dragging')
     }
-    await page.mouse.move(end.x,end.y,{steps:5})
     await page.mouse.up()
     await wait()
     const after=await state()
     assert.equal(after.lastDrop,reject??'fit',name+' on '+target+' '+JSON.stringify(after))
     assert.equal(after.installed.includes(name),!reject,JSON.stringify(after))
+    if(reject){
+      assert.equal(after.selected,name)
+      assert.ok((await transform())[name])
+      if(reject==='orientation')assert.ok(await page.locator('#rotate.hint').isVisible())
+    }
     await blank()
   }
   async function motion(...names){
@@ -106,6 +131,62 @@ try{
     await crank(0)
   }
   const rotate=()=>page.locator('#rotate').tap()
+  async function tallPhone(){
+    await page.setViewportSize({width:412,height:915})
+    await settle()
+    await page.evaluate(()=>{
+      window.thumb=[]
+      for(const type of ['pointerdown','pointermove','pointerup']){
+        document.addEventListener(type,e=>window.thumb.push({type,x:e.clientX,y:e.clientY}),true)
+      }
+    })
+    // Intentionally stop 36px shy of the joint, outside the old snap radius.
+    await drag('P1',{miss:36})
+    const path=await page.evaluate(()=>window.thumb)
+    assert.equal(path.at(-1).type,'pointerup')
+    assert.ok(path.every(q=>q.y>=460))
+    const travel=path.find(q=>q.type==='pointerdown').y-path.at(-1).y
+    assert.ok(travel>=180&&travel<=230)
+    await next()
+    const p=(await state()).parts[0]
+    await page.touchscreen.tap(p.part.x,p.part.y)
+    await settle()
+    const held=await state()
+    assert.equal(held.selected,'P1')
+    assert.ok(held.parked&&held.tip.y<held.split&&(await transform()).P1)
+    assert.ok(await page.locator('#fret .part').first().isHidden())
+    const p2=(await state()).parts.find(p=>p.name==='P2')
+    await page.touchscreen.tap(p2.part.x,p2.part.y)
+    await settle()
+    assert.equal((await state()).selected,'P2')
+    assert.equal((await state()).parked,true)
+    await page.touchscreen.tap(p.part.x,p.part.y)
+    await settle()
+    assert.equal((await state()).selected,'P1')
+    assert.equal((await state()).parked,true)
+    for(const id of ['putback','rotate','wheel']){
+      const b=await page.locator('#'+id).boundingBox()
+      assert.ok(b.width>=48&&b.width<=60&&b.x+b.width/2>=206&&b.y>=460&&b.y+b.height<held.split)
+    }
+    await drag('P1',{reject:'orientation'})
+    await rotate()
+    assert.equal((await state()).parts[0].turn,0)
+    await page.touchscreen.tap(295,735)
+    await wait()
+    assert.equal((await state()).lastDrop,'fit')
+    assert.deepEqual((await state()).installed,['P1'])
+    for(const name of ['P2','P3','P4'])await drag(name)
+    await next()
+    for(const name of ['P1','P2','P6','P3','P4','P5','P7'])await drag(name)
+    assert.ok((await state()).complete)
+    const minY=await page.evaluate(()=>Math.min(...window.thumb.map(p=>p.y)))
+    assert.ok(minY>=460,'top-half pointer at '+minY)
+    console.log('412×915 · all stages · shortest pointer y',minY,'· wing travel',travel,'· tap, steer, rotate, retry')
+    await page.setViewportSize({width:390,height:844})
+    await page.reload()
+    await page.waitForFunction(()=>!!window.__KINETIC_TEST__)
+  }
+  await tallPhone()
   await shot('01_stage1_initial')
   await drag('P1',{mid:true})
   await motion('drive','pinion','pushrod','P1','wing-R','reverse1','reverse-1')
@@ -113,10 +194,30 @@ try{
   await shot('03_stage1_complete')
   await next()
   await shot('04_stage2_initial')
+  const p1s2=(await state()).parts.find(p=>p.name==='P1')
+  await page.touchscreen.tap(p1s2.part.x,p1s2.part.y)
+  await settle()
+  {
+    const before=await state()
+    assert.equal(before.selected,'P1')
+    assert.equal(before.parked,true)
+    await page.mouse.move(before.tip.x,before.tip.y)
+    await page.mouse.down()
+    assert.equal((await state()).gesture,'lift')
+    await page.mouse.move(before.tip.x+18,before.tip.y-18,{steps:3})
+    const mid=await state()
+    assert.equal(mid.yaw,before.yaw)
+    assert.equal(mid.elev,before.elev)
+    await page.mouse.up()
+    await wait()
+    if((await state()).selected)await putback()
+  }
   await drag('P3',{reject:'order'})
+  await putback()
   await drag('P2')
   await drag('P3')
   await drag('P4',{target:'P3',reject:'socket'})
+  await putback()
   await drag('P4')
   const disconnected=await transform()
   await crank(.83);await settle()
@@ -131,9 +232,12 @@ try{
   await next()
   await shot('06_stage3_initial')
   await drag('P6',{reject:'order'})
+  await putback()
   await drag('P5',{reject:'order'})
+  await putback()
   for(const name of ['P1','P2','P6','P3'])await drag(name)
   await drag('P4',{target:'P3',reject:'socket'})
+  await putback()
   await drag('P4')
   const free=(await transform()).P4
   await crank(.68);await settle()
@@ -148,6 +252,7 @@ try{
   assert.equal((await state()).parts.find(p=>p.name==='P5').placedTurn,2)
   assert.ok(Math.abs((await transform()).P5[0]+1)<1e-6,'seated half-turn was discarded')
   await drag('P7',{target:'P5',reject:'socket'})
+  await putback()
   await drag('P7')
   await motion('input-wheel','crown-wheel','P3','P4','P5','P7')
   assert.ok((await state()).complete)
