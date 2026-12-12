@@ -7,6 +7,7 @@ import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js'
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js'
 import {extrude} from '../cad/extrude.js'
 import {THICKNESS} from '../cad/shapes.js'
+import {glide} from '../cad/clearance.js'
 
 let seed=59172
 const random=()=>((seed=Math.imul(1664525,seed)+1013904223>>>0)/4294967296)
@@ -104,6 +105,9 @@ export function studio(main){
   scene.add(key,key.target,fill,rim,floor,contact)
   const model=new THREE.Group()
   scene.add(model)
+  const ghostGroup=new THREE.Group()
+  scene.add(ghostGroup)
+  const ghosts=new Map()
   const outline=new THREE.LineBasicMaterial({color:0x5e321d,transparent:true,opacity:.81})
   // Trace only existing cut edges. These narrow bands stay on the wood
   // under orbit and are occluded by the pieces in front of them.
@@ -175,11 +179,15 @@ export function studio(main){
     main.classList.add('cartridge')
     main.style.setProperty('--top',theme.bgTop??'#f3e2cb')
     main.style.setProperty('--bottom',theme.bgBottom??'#c79a76')
+    floor.visible=false;contact.visible=false
     const span=Math.max(s.view,s.height??0,140)
     key.target.position.fromArray(s.focus)
     key.position.copy(key.target.position).add(new THREE.Vector3(-.7,1.1,1).multiplyScalar(span))
     Object.assign(key.shadow.camera,{left:-span,right:span,top:span,bottom:-span,far:span*4})
     key.shadow.camera.updateProjectionMatrix()
+    const under=new THREE.DirectionalLight(0xffe6cc,.45)
+    under.position.copy(key.target.position).add(new THREE.Vector3(.4,-1.2,-.6).multiplyScalar(span))
+    lamps.push(under);scene.add(under)
     contact.scale.set(s.view*.97,s.view*.54,1)
     contact.position.set(s.focus[0],-.02,s.focus[2])
     for(const l of theme.lanternLights??[]){
@@ -264,8 +272,79 @@ export function studio(main){
         for(const o of items){o.batched=true;o.mesh=mesh}
       }else items[0].mesh=mesh
     }
+    for(const p of s.parts){
+      const g=new THREE.Group()
+      g.matrixAutoUpdate=false;g.visible=false
+      const invRest=p.rest.clone().invert()
+      const gGeos=[],edgeVerts=[]
+      for(const o of s.solids){
+        if(o.part!==p.name)continue
+        const rel=invRest.clone().multiply(o.rest)
+        const geo=extrude(o.profile,2)
+        geo.applyMatrix4(rel)
+        geo.clearGroups()
+        gGeos.push(geo)
+        for(const ring of [o.profile.outer,...o.profile.holes]){
+          for(const z of [-1.04,1.04])for(let i=1;i<ring.length;i++){
+            const a=new THREE.Vector3(...ring[i-1],z).applyMatrix4(rel)
+            const b=new THREE.Vector3(...ring[i],z).applyMatrix4(rel)
+            edgeVerts.push(a.x,a.y,a.z,b.x,b.y,b.z)
+          }
+        }
+      }
+      const fillGeo=gGeos.length===1?gGeos[0]:mergeGeometries(gGeos)
+      if(gGeos.length>1)for(const gg of gGeos)gg.dispose()
+      const fillMat=new THREE.MeshBasicMaterial({color:0xffb84d,transparent:true,opacity:.24,depthWrite:false,side:THREE.DoubleSide,
+        polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1})
+      const edgeMat=new THREE.LineBasicMaterial({color:0xffe28a,transparent:true,opacity:.85,depthWrite:false})
+      const edgeGeo=new THREE.BufferGeometry()
+      edgeGeo.setAttribute('position',new THREE.Float32BufferAttribute(edgeVerts,3))
+      const localDir=glide(p,0).normalize().transformDirection(invRest).normalize()
+      const ctr=new THREE.Vector3(...(p.localCenter??[0,0,0]))
+      const tip=ctr.clone().addScaledVector(localDir,4),tail=ctr.clone().addScaledVector(localDir,24)
+      let ortho=new THREE.Vector3(1,0,0).cross(localDir)
+      if(ortho.lengthSq()<1e-5)ortho=new THREE.Vector3(0,1,0).cross(localDir)
+      ortho.normalize()
+      const headBase=tip.clone().addScaledVector(localDir,5.2)
+      const w1=headBase.clone().addScaledVector(ortho,3.2),w2=headBase.clone().addScaledVector(ortho,-3.2)
+      const arrowGeo=new THREE.BufferGeometry()
+      arrowGeo.setAttribute('position',new THREE.Float32BufferAttribute([
+        tail.x,tail.y,tail.z,tip.x,tip.y,tip.z,
+        tip.x,tip.y,tip.z,w1.x,w1.y,w1.z,
+        tip.x,tip.y,tip.z,w2.x,w2.y,w2.z
+      ],3))
+      const arrowMat=new THREE.LineBasicMaterial({color:0xffcf70,transparent:true,opacity:.75,depthWrite:false})
+      g.add(new THREE.Mesh(fillGeo,fillMat),new THREE.LineSegments(edgeGeo,edgeMat),new THREE.LineSegments(arrowGeo,arrowMat))
+      ghostGroup.add(g)
+      ghosts.set(p.name,{group:g,fillMat,edgeMat,arrowMat,part:p})
+    }
+  }
+  function setGhosts(visibleSpecs=[],angle=0){
+    for(const {group} of ghosts.values())group.visible=false
+    for(const {part,active,locked,flash=0} of visibleSpecs){
+      const entry=ghosts.get(part.name)
+      if(!entry)continue
+      entry.group.visible=true
+      entry.group.matrix.copy(part.pose(angle))
+      entry.group.matrixWorldNeedsUpdate=true
+      if(locked){
+        entry.fillMat.color.setHex(0xd48a6a);entry.fillMat.opacity=.12
+        entry.edgeMat.color.setHex(0xefb49a);entry.edgeMat.opacity=.48
+        entry.arrowMat.color.setHex(0xefb49a);entry.arrowMat.opacity=.25
+      }else if(active){
+        entry.fillMat.color.setHex(0xffc95c);entry.fillMat.opacity=.38+.14*flash
+        entry.edgeMat.color.setHex(0xfff1b8);entry.edgeMat.opacity=.96
+        entry.arrowMat.color.setHex(0xfff1b8);entry.arrowMat.opacity=.92
+      }else{
+        entry.fillMat.color.setHex(0xffb444);entry.fillMat.opacity=.22
+        entry.edgeMat.color.setHex(0xffe08a);entry.edgeMat.opacity=.78
+        entry.arrowMat.color.setHex(0xffcf70);entry.arrowMat.opacity=.65
+      }
+    }
   }
   function populate(solids,stage,s){
+    for(const {group} of ghosts.values())for(const child of group.children){child.geometry.dispose();child.material.dispose()}
+    ghosts.clear();ghostGroup.clear()
     for(const {band} of lips){band.geometry.dispose();band.material.dispose()}
     lips.length=0
     for(const m of model.children){
@@ -280,6 +359,7 @@ export function studio(main){
     model.clear()
     if(s?.blueprint)return cartridgeModel(s)
     main.classList.remove('cartridge')
+    floor.visible=true;contact.visible=true
     const base=solids.find(o=>o.name==='plinth')
     contact.scale.set(140,base?65:140,1)
     contact.position.set(0,-.02,base?base.pose(0).elements[14]:0)
@@ -333,5 +413,5 @@ export function studio(main){
       composer.render()
     }else renderer.render(scene,camera)
   }
-  return {renderer,camera,populate,lightJoints,url,draw,burst,dust,resizeEffects}
+  return {renderer,camera,populate,lightJoints,setGhosts,sceneFlags:()=>({floorVisible:floor.visible,contactVisible:contact.visible}),url,draw,burst,dust,resizeEffects}
 }

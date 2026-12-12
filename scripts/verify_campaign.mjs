@@ -133,41 +133,27 @@ try {
     const init = await page.evaluate(() => window.__KINETIC_TEST__.state())
     assert.equal(init.parts.length, expectedCount)
     for (const part of init.parts) {
+      const curState = await page.evaluate(() => window.__KINETIC_TEST__.state())
+      if (curState.installed.includes(part.name)) continue
       const needTurn = (4 - (part.turn % (4 / part.sym))) % (4 / part.sym)
-      await page.evaluate(async ({ name, turns }) => {
+      await page.evaluate(async ({ name }) => {
         const api = window.__KINETIC_TEST__
         api.crank(0)
-        // Seat directly via test harness drop after aligning orientation if needed.
         const st = api.state()
         const p = st.parts.find((x) => x.name === name)
         if (!p) throw Error('Missing part ' + name)
-      }, { name: part.name, turns: needTurn })
-      // Use UI #pick/rotate only if turn mismatches, else drop cleanly
+      }, { name: part.name })
       if (needTurn > 0) {
-        await page.evaluate((name) => {
-          const idx = window.__KINETIC_TEST__.state().parts.findIndex((x) => x.name === name)
-          return idx
-        }, part.name)
         await page.locator('#pick').tap().catch(() => {})
         await waitFree()
-        // If another part got picked, select via drop path directly after testing turn
         for (let k = 0; k < needTurn; k++) {
           const cur = await page.evaluate(() => window.__KINETIC_TEST__.state().selected)
           if (cur === part.name) await page.locator('#rotate').tap()
         }
       }
-      const res = await page.evaluate(({ name, turns }) => {
-        const api = window.__KINETIC_TEST__
-        const st = api.state()
-        if (st.selected !== name) {
-          // Put back previous selection if held, or align directly
-          if (turns > 0) {
-            // drop once after selecting via click isn't guaranteed; drop directly handles fit check
-          }
-        }
-        return api.drop(name)
-      }, { name: part.name, turns: needTurn })
-      // If orientation rejected because pick didn't select that exact part, cycle #rotate while holding and seat
+      const res = await page.evaluate(({ name }) => {
+        return window.__KINETIC_TEST__.drop(name)
+      }, { name: part.name })
       if (res === 'orientation') {
         for (let t = 0; t < 4; t++) {
           await page.evaluate(() => window.__KINETIC_TEST__.rotate())
@@ -184,6 +170,23 @@ try {
     assert.equal(finalState.complete, true, `Stage ${finalState.stageId} not complete`)
   }
 
+  async function verifyManualShot(expectedParts, expectedChecked, shotPath) {
+    await page.locator('#guide').tap()
+    const info = await page.evaluate(() => ({
+      open: window.__KINETIC_TEST__.state().manualOpen,
+      parts: document.querySelectorAll('#blueprint [data-part]').length,
+      checked: document.querySelectorAll('#blueprint .checked').length,
+      txt: document.querySelector('#blueprint').textContent,
+      svgTexts: document.querySelectorAll('svg text').length,
+    }))
+    assert.equal(info.open, true)
+    assert.equal(info.parts, expectedParts)
+    assert.equal(info.checked, expectedChecked)
+    assert.equal(info.txt, '')
+    assert.equal(info.svgTexts, 0)
+    if (shotPath) await page.screenshot({ path: shotPath })
+  }
+
   for (const entry of EXPECTED) {
     if (entry.stage > 1) {
       await page.locator(`#levels button:nth-child(${entry.stage})`).tap()
@@ -195,20 +198,102 @@ try {
     }
     await settle()
     await assertLayout(`mobile-${entry.id}`)
+
+    // Floorless check on every cartridge stage
+    const s0 = await page.evaluate(() => window.__KINETIC_TEST__.state())
+    assert.equal(s0.floorVisible, false, `${entry.id}: floor should be hidden in cartridge mode`)
+    assert.equal(s0.contactVisible, false, `${entry.id}: contact blob should be hidden in cartridge mode`)
+
+    // Per-stage UX checks before completing
+    if (entry.id === 'biplane') {
+      // Install upper-locking-deck first, open manual mid-assembly, screenshot, test interactive pick from manual
+      const r0 = await page.evaluate(() => window.__KINETIC_TEST__.drop('upper-locking-deck'))
+      assert.equal(r0, 'fit')
+      await waitFree()
+      await verifyManualShot(4, 1, 'qa/campaign/manual_01_biplane.png')
+      await page.locator('#blueprint [data-pick="drive"]').click()
+      await waitFree()
+      const afterManualPick = await page.evaluate(() => window.__KINETIC_TEST__.state())
+      assert.equal(afterManualPick.manualOpen, false, 'clicking manual part should close manual')
+      assert.equal(afterManualPick.selected, 'drive', 'clicking drive in manual should lift drive')
+      assert.equal(afterManualPick.parked, true)
+      await page.locator('#putback').tap()
+      await waitFree()
+    } else if (entry.id === 'theatre') {
+      const p1 = s0.parts.find((p) => p.name === 'P1-orrery-24')
+      const p2 = s0.parts.find((p) => p.name === 'P2-orrery-24')
+      assert.equal(p1.sym, 4, 'round 24T gear should have sym=4')
+      assert.ok(p1.equiv && p1.equiv === p2.equiv, 'P1 and P2 24T gears must share equiv group')
+      // Tap P1 on tray, rotate once, capture ghost guide shot, then tap directly on P2's 3D socket!
+      await page.touchscreen.tap(p1.part.x, p1.part.y)
+      await waitFree()
+      await page.locator('#rotate').tap()
+      await settle()
+      await page.screenshot({ path: 'qa/campaign/ghost_02_theatre.png' })
+      await page.touchscreen.tap(p2.socket.x, p2.socket.y)
+      await waitFree()
+      const afterSwap = await page.evaluate(() => window.__KINETIC_TEST__.state())
+      assert.equal(afterSwap.lastDrop, 'fit', 'rotated twin gear tapped onto matching twin socket should fit')
+      assert.ok(afterSwap.installed.includes('P2-orrery-24'), 'P2 socket should be filled by swapped twin gear')
+      // Verify P3-orrery-20 can be installed immediately BEFORE P1-orrery-24 (no artificial gear order lock)
+      const p3Res = await page.evaluate(() => window.__KINETIC_TEST__.drop('P3-orrery-20'))
+      assert.equal(p3Res, 'fit', 'P3-orrery-20 should install freely without non-physical order lock')
+      await waitFree()
+      await verifyManualShot(7, 2, 'qa/campaign/manual_02_theatre.png')
+      await page.locator('#manualClose').tap()
+    } else if (entry.id === 'lighthouse') {
+      // Verify sail-1..4 screen sockets are well separated (not piled on [0,134,39])
+      const sails = s0.parts.filter((p) => p.name.startsWith('sail-'))
+      assert.equal(sails.length, 4)
+      for (let i = 0; i < sails.length; i++) {
+        for (let j = i + 1; j < sails.length; j++) {
+          const d = Math.hypot(sails[i].socket.x - sails[j].socket.x, sails[i].socket.y - sails[j].socket.y)
+          assert.ok(d >= 25, `lighthouse sails ${sails[i].name} & ${sails[j].name} overlapped at dist=${d.toFixed(1)}px`)
+        }
+      }
+      for (const nm of ['capstan-and-key', 'wind-flange', 'dovetail-rotor']) {
+        assert.equal(await page.evaluate((n) => window.__KINETIC_TEST__.drop(n), nm), 'fit')
+        await waitFree()
+      }
+      await verifyManualShot(10, 3, 'qa/campaign/manual_05_lighthouse.png')
+      await page.locator('#manualClose').tap()
+    } else if (entry.id === 'orrery') {
+      // Verify planet rings sit in upper celestial frame rather than Y=23 plinth floor
+      const selene = s0.parts.find((p) => p.name === 'selene-latitude')
+      const gaia = s0.parts.find((p) => p.name === 'gaia-latitude')
+      assert.ok(selene.socket.y < s0.split * 0.65, `selene-latitude socket too low (${selene.socket.y} vs split ${s0.split})`)
+      assert.ok(gaia.socket.y < s0.split * 0.65, `gaia-latitude socket too low (${gaia.socket.y} vs split ${s0.split})`)
+      for (const nm of ['input-40', 'input-30', 'winding-lever', 'lunar-pinion-12']) {
+        assert.equal(await page.evaluate((n) => window.__KINETIC_TEST__.drop(n), nm), 'fit')
+        await waitFree()
+      }
+      await verifyManualShot(12, 4, 'qa/campaign/manual_06_orrery.png')
+      await page.locator('#manualClose').tap()
+
+      // True unrestricted 360-degree vertical rotation (underside + over the pole flip!)
+      const startDragY = 210
+      await page.mouse.move(195, startDragY)
+      await page.mouse.down()
+      await page.mouse.move(195, startDragY - 170, { steps: 8 })
+      await settle()
+      const underState = await page.evaluate(() => window.__KINETIC_TEST__.state())
+      assert.ok(underState.elev < -0.5, `Expected unrestricted underside pitch < -0.5, got ${underState.elev}`)
+      await page.screenshot({ path: 'qa/campaign/underside_06_orrery.png' })
+      await page.mouse.move(195, startDragY - 390, { steps: 10 })
+      await page.mouse.up()
+      await settle()
+      const flippedState = await page.evaluate(() => window.__KINETIC_TEST__.state())
+      assert.ok(flippedState.camUpY < 0, `Expected full 360 tumbling past south pole (camUpY < 0), got ${flippedState.camUpY}`)
+      await page.locator('#reset').tap()
+      await settle()
+      const resetState = await page.evaluate(() => window.__KINETIC_TEST__.state())
+      assert.ok(resetState.camUpY > 0.9, `Reset did not restore upright camera: camUpY=${resetState.camUpY}`)
+    }
+
     await installAllParts(entry.players)
 
     if (entry.id === 'theatre') {
-      await page.locator('#guide').tap()
-      const manualInfo = await page.evaluate(() => ({
-        open: window.__KINETIC_TEST__.state().manualOpen,
-        parts: document.querySelectorAll('#blueprint [data-part]').length,
-        checked: document.querySelectorAll('#blueprint .checked').length,
-        txt: document.querySelector('#blueprint').textContent,
-      }))
-      assert.equal(manualInfo.open, true)
-      assert.equal(manualInfo.parts, 7)
-      assert.equal(manualInfo.checked, 7)
-      assert.equal(manualInfo.txt, '')
+      await verifyManualShot(7, 7, null)
       await page.locator('#manualClose').tap()
     }
 

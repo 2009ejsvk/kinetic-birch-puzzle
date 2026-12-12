@@ -1,4 +1,4 @@
-import {Vector3,Raycaster,Plane} from 'three'
+import {Vector3,Raycaster,Plane,Quaternion,Euler,Matrix4} from 'three'
 import {loadCartridge} from '../cad/cartridge.js'
 import {approach,obstruction,seated,glide,liftDistance} from '../cad/clearance.js'
 import {stage,allowed,sheetPath} from '../cad/stages.js'
@@ -18,15 +18,49 @@ let cartridge=singleId?await fetchCartridge(singleId):!legacyMode?await fetchCar
 const foley=createBirchFoley()
 const unlock=()=>foley.unlock()
 const toggle=()=>{foley.setMuted(!foley.isMuted());return !foley.isMuted()}
-const {renderer,camera,populate,lightJoints,url,draw,burst,dust,resizeEffects}=studio(main)
+const {renderer,camera,populate,lightJoints,setGhosts,sceneFlags,url,draw,burst,dust,resizeEffects}=studio(main)
 const reticle=$('#aim')
 const V=(...a)=>new Vector3(...a),pos=m=>V().setFromMatrixPosition(m)
 const clamp=(v,l,h)=>Math.max(l,Math.min(h,v))
 const completed=new Set(),pointers=new Map()
-const manual=$('#manual'),guide=$('#guide')
-let targetJoint,hoverPos,focus,zoom=1,zoomGoal=1,pinch
+const manual=$('#manual'),guide=$('#guide'),blueprintEl=$('#blueprint')
+let targetJoint,hoverPos,focus,zoom=1,zoomGoal=1,pinch,camQ=new Quaternion()
 let s,installed,selected,gesture,animation,yaw,elev,angle,speed,width,height,split,scale,macro=false,activeStage=1,loadSeq=0
-let lastDrop,tip,parked,dirty=true,last=0,tickTime=0
+let lastDrop,tip,parked,dirty=true,last=0,tickTime=0,prereqTimer
+const quatFromYawElev=(y,e)=>new Quaternion().setFromEuler(new Euler(-e,y,0,'YXZ'))
+function syncYawElevFromQuat(){
+  const dir=V(0,0,1).applyQuaternion(camQ)
+  elev=Math.asin(clamp(dir.y,-1,1))
+  yaw=Math.atan2(dir.x,dir.z)
+}
+const worldCenter=(p,a=angle)=>cartridge&&p?.localCenter?V(...p.localCenter).applyMatrix4(p.pose(a)):pos(p.pose(a))
+const worldCenterFromMatrix=(p,m)=>cartridge&&p?.localCenter?V(...p.localCenter).applyMatrix4(m):pos(m)
+function originForCenter(p,rotMat,centerWorld){
+  if(!cartridge||!p?.localCenter)return centerWorld.clone()
+  const r=new Matrix4().extractRotation(rotMat)
+  return centerWorld.clone().sub(V(...p.localCenter).applyMatrix4(r))
+}
+const matchesPart=(p,joint)=>!!p&&!!joint&&(joint===p||(!!cartridge&&!!p.equiv&&joint.equiv===p.equiv))
+const snapRadius=isParked=>cartridge?(isParked?72:clamp(scale*26,56,84)):(isParked?58:clamp(scale*16,44,58))
+const hoverLift=joint=>cartridge?Math.min(28,Math.max(16,(joint.insert?.travel??40)*.42)):14
+const isPartReady=p=>allowed(p,installed)||(!!cartridge&&!!p.equiv&&s.parts.some(o=>!installed.has(o.name)&&o.equiv===p.equiv&&allowed(o,installed)))
+function swapTraySlot(a,b){
+  for(const k of ['x','y','contour','sheetAngle','partEl','voidEl']){
+    const tmp=a[k];a[k]=b[k];b[k]=tmp
+  }
+}
+function flashPrereqs(joint){
+  clearTimeout(prereqTimer)
+  const missing=(joint.requires??[]).filter(r=>!installed.has(r))
+  for(const p of s.parts)p.partEl.classList.remove('prereq-flash')
+  if(!missing.length)return
+  void fret.getBoundingClientRect()
+  for(const name of missing){
+    const req=s.parts.find(x=>x.name===name)
+    if(req&&!installed.has(req.name))req.partEl.classList.add('prereq-flash')
+  }
+  prereqTimer=setTimeout(()=>{for(const p of s?.parts??[])p.partEl.classList.remove('prereq-flash')},1250)
+}
 function sound(kind){
   if(kind==='punch')foley.popFromSheet(1)
   else if(kind==='tick')foley.slideWood(.45)
@@ -45,8 +79,14 @@ function updateCamera(){
   const center=macro?height*.5:split*.505
   Object.assign(camera,{left:-width/(2*scale),right:width/(2*scale),top:center/scale,bottom:(center-height)/scale})
   const target=focus
-  camera.position.copy(target).addScaledVector(V(Math.sin(yaw)*Math.cos(elev),Math.sin(elev),Math.cos(yaw)*Math.cos(elev)),425)
-  camera.lookAt(target);camera.updateProjectionMatrix();camera.updateMatrixWorld()
+  if(cartridge){
+    camera.position.copy(target).add(V(0,0,425).applyQuaternion(camQ))
+    camera.quaternion.copy(camQ)
+  }else{
+    camera.position.copy(target).addScaledVector(V(Math.sin(yaw)*Math.cos(elev),Math.sin(elev),Math.cos(yaw)*Math.cos(elev)),425)
+    camera.lookAt(target)
+  }
+  camera.updateProjectionMatrix();camera.updateMatrixWorld()
   if(parked)tip=socket(targetJoint)
   dirty=true
 }
@@ -64,7 +104,8 @@ function trayShape(p){
 function start(id){
   s=cartridge??stage(id);installed=new Set();s.driveState.installed=installed;lastDrop=null;angle=speed=0;selected=gesture=animation=null
   if(legacyMode)activeStage=s.id
-  yaw=s.yaw;elev=s.elev;dust.visible=false
+  yaw=s.yaw;elev=s.elev;camQ=quatFromYawElev(yaw,elev);dust.visible=false
+  clearTimeout(prereqTimer)
   tip=targetJoint=hoverPos=pinch=null;parked=false
   zoom=zoomGoal=1;focus=V(...s.focus);pointers.clear()
   populate(s.solids,s.id,s)
@@ -91,7 +132,11 @@ function start(id){
 function ui(){
   const remaining=s.parts.filter(p=>!installed.has(p.name))
   for(const p of s.parts){
-    p.partEl.style.display=installed.has(p.name)||p===selected?'none':''
+    const open=!installed.has(p.name)&&p!==selected
+    p.partEl.style.display=open?'':'none'
+    const ready=!cartridge||isPartReady(p)
+    p.partEl.classList.toggle('ready',open&&ready)
+    p.partEl.classList.toggle('locked',open&&!ready)
   }
   levels.forEach((b,i)=>{b.hidden=legacyMode&&i>=3;b.classList.toggle('active',i+1===activeStage);b.classList.toggle('done',completed.has(i+1))})
   const busy=animation?.ok||animation?.returning
@@ -131,7 +176,7 @@ function tray(p){
   const pt=new DOMPoint(p.x,p.y).matrixTransform(fret.getScreenCTM())
   return point({clientX:pt.x,clientY:pt.y})
 }
-const socket=p=>project(pos(p.pose(angle)))
+const socket=p=>project(worldCenter(p,angle))
 const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y)
 function hitContour(q,ring,margin=18,hit={}){
   let inside=false,nearest=Infinity
@@ -166,9 +211,10 @@ function openSockets(){
   return s.parts.filter(p=>!installed.has(p.name)).sort((a,b)=>socket(a).x-socket(b).x||socket(a).y-socket(b).y)
 }
 function fitting(p,q){
-  if((parked?targetJoint:nearest(q).joint)!==p||dist(q,socket(p))>(parked?58:clamp(scale*16,44,58)))return 'socket'
-  if(!allowed(p,installed))return 'order'
-  if(p.turn%(4/p.sym))return 'orientation'
+  const cand=parked?targetJoint:nearestFor(p,q).joint
+  if(!cand||!matchesPart(p,cand)||dist(q,socket(cand))>snapRadius(parked))return 'socket'
+  if(!allowed(cand,installed))return 'order'
+  if(p.turn%(4/cand.sym))return 'orientation'
   return 'fit'
 }
 function reach(g,q){
@@ -177,7 +223,7 @@ function reach(g,q){
   return {x:clamp(x,24,width-24),y:clamp(y,36,height-30)}
 }
 function above(joint){
-  return pos(joint.pose(angle)).add(glide(joint,angle).setLength(14))
+  return worldCenter(joint,angle).add(glide(joint,angle).setLength(hoverLift(joint)))
 }
 function aim(joint){
   targetJoint=joint;parked=true;tip=socket(joint)
@@ -195,58 +241,94 @@ function liftPart(p){
   selected=p;selected.partEl.classList.remove('ready')
   const open=openSockets()
   hoverPos=null
-  aim(open.includes(targetJoint)?targetJoint:open.find(o=>o!==p)??open[0])
+  if(cartridge){
+    const match=open.find(o=>matchesPart(p,o)&&allowed(o,installed))??open.find(o=>matchesPart(p,o))??open[0]
+    aim(match)
+  }else{
+    aim(open.includes(targetJoint)?targetJoint:open.find(o=>o!==p)??open[0])
+  }
   speed=0;sound('punch');ui()
 }
-function nearest(q){
-  let joint,d=Infinity
+function nearestFor(p,q){
+  let anyJoint,anyD=Infinity,matchJoint,matchD=Infinity,matchReady=false
+  const rSnap=snapRadius(false)
   for(const other of s.parts){
     if(installed.has(other.name))continue
     const r=dist(q,socket(other))
-    if(r<d){joint=other;d=r}
+    if(r<anyD){anyJoint=other;anyD=r}
+    if(cartridge&&p&&matchesPart(p,other)){
+      const ready=allowed(other,installed)
+      const better=r<=rSnap&&(matchD>rSnap||(ready&&!matchReady)||(ready===matchReady&&r<matchD))
+      if(better||(matchD>rSnap&&r<matchD)){matchJoint=other;matchD=r;matchReady=ready}
+    }
   }
-  return {joint,d}
+  if(cartridge&&matchJoint&&matchD<=rSnap)return {joint:matchJoint,d:matchD}
+  return {joint:anyJoint,d:anyD}
 }
+const nearest=q=>cartridge&&selected?nearestFor(selected,q):nearestFor(null,q)
 function loose(p,q){
-  const m=seated(p,angle,p.visTurn)
-  if(parked)return m.setPosition(hoverPos)
-  // The joinery datum stays on the pointer ray until release.
-  return m.setPosition(screen(q.x,q.y,pos(m)).addScaledVector(camera.getWorldDirection(V()),-liftDistance))
+  let orientPart=p
+  if(cartridge&&targetJoint&&matchesPart(p,targetJoint)&&(parked||dist(q,socket(targetJoint))<=snapRadius(false))){
+    orientPart=targetJoint
+  }
+  const m=seated(orientPart,angle,p.visTurn)
+  const ctr=parked?hoverPos:screen(q.x,q.y,worldCenter(orientPart,angle)).addScaledVector(camera.getWorldDirection(V()),-liftDistance)
+  return m.setPosition(originForCenter(orientPart,m,ctr))
 }
 function attempt(p,q,putback=false){
-  const {joint,d}=nearest(q)
-  const returning=putback||(!parked&&d>clamp(scale*16,44,58))
-  const from=loose(p,q)
-  const staging=parked?above(p):pos(from)
-  let result=returning?'return':fitting(p,q),path
-  if(!parked&&!returning){
-    hoverPos=pos(from)
-    aim(joint)
+  const {joint,d}=nearestFor(p,q)
+  const returning=putback||(!parked&&d>snapRadius(false))
+  const fromBefore=loose(p,q)
+  let activePart=p,result=returning?'return':fitting(p,q),path
+  if(!returning&&cartridge&&joint&&joint!==p&&matchesPart(p,joint)&&!installed.has(joint.name)){
+    if(result==='fit'||parked){
+      swapTraySlot(p,joint)
+      joint.turn=p.turn;joint.visTurn=p.visTurn;joint.turnGoal=p.turnGoal
+      p.turn=p.visTurn=p.turnGoal=p.step
+      activePart=selected=joint
+      targetJoint=joint
+    }
   }
-  // With the output already installed the unladen crank can be at an
-  // arbitrary phase. Seat on the nearest input tooth, keeping the driven
-  // components stationary throughout the small indexing motion.
-  const teeth=s.id===2&&p.name==='P1'&&installed.has('P2')?18:s.id===3&&p.name==='P5'?16:0
+  const from=activePart===p?fromBefore:loose(activePart,q)
+  let cadTurn=activePart.turn,endTurn=activePart.turnGoal
+  if(result==='fit'&&cartridge&&activePart.autoIndex){
+    cadTurn=activePart.freeSpin?0:activePart.turn
+    if(cadTurn===0)endTurn=Math.round(activePart.visTurn/4)*4
+  }
+  const teeth=s.id===2&&activePart.name==='P1'&&installed.has('P2')?18:s.id===3&&activePart.name==='P5'?16:0
   const endAngle=teeth?Math.round(angle*teeth/(2*PI))*2*PI/teeth:angle
+  const staging=parked?(cartridge
+    ?originForCenter(activePart,seated(activePart,endAngle,cadTurn),worldCenter(activePart,endAngle).addScaledVector(glide(activePart,endAngle).normalize(),hoverLift(activePart)))
+    :above(activePart)):pos(from)
+  if(!parked&&!returning){
+    hoverPos=worldCenterFromMatrix(activePart,from)
+    aim(targetJoint&&matchesPart(activePart,targetJoint)&&!installed.has(targetJoint.name)?targetJoint:(joint??activePart))
+  }
+  if(cartridge&&result==='order'){
+    const cand=parked?targetJoint:joint
+    if(cand)flashPrereqs(cand)
+  }
   // A quick second tap can arrive halfway between sockets. Complete the
   // free hover glide before starting the collision-checked insertion.
   if(result==='fit'){
-    const fromOffset=staging.clone().sub(pos(p.pose(endAngle)))
+    const fromOffset=staging.clone().sub(pos(activePart.pose(endAngle)))
     if(cartridge){
-      const dir=glide(p,endAngle).normalize(),stroke=dir.clone().multiplyScalar(p.insert.travel)
-      const high=dir.clone().multiplyScalar(Math.max(p.insert.travel,liftDistance))
+      const savedTurn=activePart.turn;activePart.turn=cadTurn
+      const dir=glide(activePart,endAngle).normalize(),stroke=dir.clone().multiplyScalar(activePart.insert.travel)
+      const high=dir.clone().multiplyScalar(Math.max(activePart.insert.travel,liftDistance))
       path=[[fromOffset,stroke,V()],[fromOffset,high,stroke,V()],
         [fromOffset,fromOffset.clone().addScaledVector(dir,liftDistance),high,stroke,V()]]
-        .find(c=>!obstruction(s,p,endAngle,installed,c))
-    }else path=approach(s,p,endAngle,installed,fromOffset)
+        .find(c=>!obstruction(s,activePart,endAngle,installed,c))
+      activePart.turn=savedTurn
+    }else path=approach(s,activePart,endAngle,installed,fromOffset)
     if(!path)result='blocked'
   }
   const ok=result==='fit'
   if(!putback)lastDrop=result
-  p.hint=result==='orientation'
+  activePart.hint=result==='orientation'
   const glideTime=ok&&parked&&pos(from).distanceTo(staging)>.1?120:0
-  animation={ok,p,now:performance.now(),result,from,path,startAngle:angle,endAngle,teeth,returning,glideTime,staging,
-    startTurn:p.visTurn,endTurn:p.turnGoal}
+  animation={ok,p:activePart,now:performance.now(),result,from,path,startAngle:angle,endAngle,teeth,returning,glideTime,staging,
+    startTurn:activePart.visTurn,endTurn,cadTurn}
   gesture=null;speed=0
   if(!ok)sound(putback?'tick':'stop')
   ui()
@@ -263,6 +345,18 @@ function place(){
   $('#wheel svg').style.transform='rotate('+(-angle)+'rad)'
   $('#wheel i').style.transform='rotate('+(-angle)+'rad)'
   lightJoints(installed,!!selected&&!animation?.returning,targetJoint?.name,.55)
+  if(cartridge){
+    if(selected&&!animation?.returning){
+      const flash=animation&&!animation.ok?1:0
+      const specs=s.parts.filter(o=>!installed.has(o.name)&&matchesPart(selected,o)).map(o=>({
+        part:o,
+        active:targetJoint===o||(!parked&&tip&&dist(tip,socket(o))<=snapRadius(false)),
+        locked:!allowed(o,installed),
+        flash
+      }))
+      setGhosts(specs,angle)
+    }else setGhosts([],angle)
+  }
 }
 function positionAssembly(p,rootMatrix,refAngle=angle){
   const xform=rootMatrix.clone().multiply(p.pose(refAngle).clone().invert())
@@ -277,8 +371,8 @@ function animate(now){
   const {p,ok,from,returning,result}=animation
   const elapsed=Math.max(0,now-animation.now)
   const t=clamp((elapsed-animation.glideTime)/(ok?355:returning?350:245),0,1)
-  const {path,startAngle,endAngle,teeth,startTurn,endTurn}=animation
-  const end=pos(p.pose(endAngle))
+  const {path,startAngle,endAngle,teeth,startTurn,endTurn,cadTurn}=animation
+  const end=worldCenter(p,endAngle)
   p.mesh.visible=true
   if(elapsed<animation.glideTime){
     const u=clamp(elapsed/animation.glideTime,0,1)
@@ -290,7 +384,7 @@ function animate(now){
       place()
     }
     // Finish the visual turn before the exact, CAD-checked insertion leg.
-    const ease=1-(1-a)**3,showTurn=a<1?startTurn+(endTurn-startTurn)*ease:p.turn
+    const ease=1-(1-a)**3,showTurn=a<1?startTurn+(endTurn-startTurn)*ease:(cadTurn??p.turn)
     const u=(path.length-2)*ease,i=Math.floor(u)
     const offset=a===1?path.at(-2).clone().multiplyScalar((1-travel)**2):
       path[i].clone().lerp(path[i+1],u-i)
@@ -303,7 +397,8 @@ function animate(now){
     lift.y+=2.8*bounce
     if(returning){
       const r=result==='return'?t:clamp((t-.38)/.62,0,1),dest=tray(p),{cx,cy}=bounds(p.profile)
-      const offset=V(cx,cy,0).applyMatrix4(from).sub(pos(from))
+      const cLocal=cartridge&&p.localCenter?V(...p.localCenter):V(cx,cy,0)
+      const offset=cLocal.applyMatrix4(from).sub(pos(from))
       lift.lerp(screen(dest.x,dest.y,lift).sub(offset),r*r*(3-2*r))
     }
     positionAssembly(p,from.clone().setPosition(lift))
@@ -315,7 +410,7 @@ function animate(now){
   if(t>=1){
     if(ok){
       if(teeth)s.driveState.index=endAngle
-      p.placedTurn=p.turn
+      p.placedTurn=p.turn=cadTurn??p.turn
       installed.add(p.name)
       burst(end,now);sound('snap')
       if(installed.size===s.parts.length){completed.add(activeStage);speed=2.5;sound('complete')}
@@ -328,7 +423,7 @@ function frame(now){
   const dt=clamp((now-last)/1000,0,.04);last=now
   const goal=V(...s.focus)
   if(gesture?.kind==='lift'&&gesture.moved)goal.copy(focus)
-  else if(selected&&targetJoint&&zoom>1.05)goal.lerp(targetJoint.insert?.targetFocus?V(...targetJoint.insert.targetFocus):pos(targetJoint.pose(angle)),clamp((zoom-1.05)*2,0,1))
+  else if(selected&&targetJoint&&zoom>1.05)goal.lerp(targetJoint.insert?.targetFocus?V(...targetJoint.insert.targetFocus):worldCenter(targetJoint,angle),clamp((zoom-1.05)*2,0,1))
   if(zoom!==zoomGoal||!focus.equals(goal)){
     const blend=1-Math.exp(-dt*14)
     zoom+=(zoomGoal-zoom)*blend
@@ -397,7 +492,8 @@ function heldHit(q){
   for(const m of meshes)m.updateMatrixWorld()
   ray(q)
   if(raycaster.intersectObjects(meshes,false).length>0)return true
-  return dist(q,project(pos(selected.mesh.matrix)))<28
+  const ctr=cartridge&&selected.localCenter?V(...selected.localCenter).applyMatrix4(selected.mesh.matrix):pos(selected.mesh.matrix)
+  return dist(q,project(ctr))<(cartridge?36:28)
 }
 function pointerAngle(q,g){
   if(g.plane&&Math.abs(ray(q).direction.z)>.14){
@@ -438,14 +534,14 @@ main.addEventListener('pointerdown',e=>{
     gesture={kind:'wheel',center,theta:wheelAngle(q,center),time:e.timeStamp}
   }else if(q.y>=split){
     const part=pick(q)
-    gesture=part?{kind:'lift',part}:{kind:'orbit',yaw,elev}
+    gesture=part?{kind:'lift',part}:{kind:'orbit',yaw,elev,prev:q}
   }else if(heldHit(q)){
     gesture={kind:'lift',origin:tip}
   }else{
     const hit=!selected&&crankHit(q)
     if(hit){
       gesture={kind:'wheel',...hit,theta:pointerAngle(q,hit),time:e.timeStamp}
-    }else gesture={kind:'orbit',yaw,elev}
+    }else gesture={kind:'orbit',yaw,elev,prev:q}
   }
   Object.assign(gesture,{start:q,id:e.pointerId,moved:false})
 })
@@ -471,7 +567,16 @@ main.addEventListener('pointermove',e=>{
     tip=reach(g,q)
     targetJoint=nearest(tip).joint
   }else if(g.kind==='orbit'&&g.moved){
-    yaw=g.yaw-x*.009;elev=clamp(g.elev+y*.007,.06,1.3)
+    if(cartridge){
+      const dx=q.x-g.prev.x,dy=q.y-g.prev.y
+      g.prev=q
+      const up=V(0,1,0).applyQuaternion(camQ),right=V(1,0,0).applyQuaternion(camQ)
+      camQ.premultiply(new Quaternion().setFromAxisAngle(up,-dx*.0085))
+        .premultiply(new Quaternion().setFromAxisAngle(right,-dy*.0085)).normalize()
+      syncYawElevFromQuat()
+    }else{
+      yaw=g.yaw-x*.009;elev=clamp(g.elev+y*.007,.06,1.3)
+    }
     updateCamera()
   }else if(g.kind==='wheel'&&g.moved){
     const theta=pointerAngle(q,g)
@@ -500,7 +605,7 @@ main.addEventListener('pointerup',e=>{
   }
   if(g.kind==='orbit'&&!g.moved&&selected&&g.start.y<split){
     const {joint,d}=nearest(q)
-    if(d<=58){aim(joint);attempt(selected,q)}
+    if(d<=snapRadius(false)){aim(joint);attempt(selected,q)}
   }
   if(g.kind==='wheel'&&!g.moved){
     speed=clamp(Math.max(0,speed)+4.8,4.8,15)
@@ -526,7 +631,7 @@ $('#pick').onclick=()=>{
   const remaining=s.parts.filter(p=>!installed.has(p.name))
   if(!remaining.length)return
   liftPart(selected?remaining[(remaining.indexOf(selected)+1)%remaining.length]:
-    remaining.find(p=>allowed(p,installed))??remaining[0])
+    remaining.find(p=>isPartReady(p))??remaining[0])
 }
 $('#target').onclick=()=>{
   if(!selected||!canHandle())return
@@ -538,21 +643,137 @@ $('#seat').onclick=()=>{if(selected&&canHandle())attempt(selected,tip)}
 $('#rotate').onclick=rotate
 $('#putback').onclick=()=>{if(selected&&canHandle())attempt(selected,tip,true)}
 $('#zoom').onclick=()=>{setZoom(zoomGoal<1.3?1.55:zoomGoal<1.85?2.1:1);sound('tick')}
-$('#reset').onclick=()=>{yaw=s.yaw;elev=s.elev;setZoom(1);updateCamera();sound('tick')}
+$('#reset').onclick=()=>{yaw=s.yaw;elev=s.elev;camQ=quatFromYawElev(yaw,elev);setZoom(1);updateCamera();sound('tick')}
 function renderManual(){
   const blueprint=$('#blueprint')
   const group=(x,y,content)=>`<g transform="translate(${x} ${y})">${content}</g>`
   const path=d=>`<path d="${d}"/>`
   const dot=(x,y,r=3)=>`<circle cx="${x}" cy="${y}" r="${r}" fill="currentColor" stroke="none"/>`
   const arrow=(x,y)=>group(x,y,path('M-10 0H9M3-6l6 6-6 6'))
+  const esc=str=>str.replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;')
   function icon(id,x,y,size){
     const svg=$('#'+id+' svg')
     return `<svg x="${x-size/2}" y="${y-size/2}" width="${size}" height="${size}" viewBox="${svg.getAttribute('viewBox')}">${svg.innerHTML}</svg>`
   }
+  function decimate(ring,maxN=22){
+    const pts=ring.slice(0,-1)
+    if(pts.length<=maxN)return pts
+    const step=Math.ceil(pts.length/maxN)
+    return pts.filter((_,i)=>i%step===0)
+  }
+  if(cartridge){
+    blueprint.setAttribute('viewBox','0 0 360 460')
+    const sy=Math.sin(s.yaw),cy=Math.cos(s.yaw),se=Math.sin(s.elev),ce=Math.cos(s.elev)
+    const fwd=V(sy*ce,se,cy*ce),right=V(cy,0,-sy),up=fwd.clone().cross(right).normalize()
+    const proj=v=>[v.dot(right),-v.dot(up),v.dot(fwd)]
+    const partByName=new Map(s.parts.map(p=>[p.name,p]))
+    let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity
+    const expand=(px,py)=>{if(px<minX)minX=px;if(px>maxX)maxX=px;if(py<minY)minY=py;if(py>maxY)maxY=py}
+    const items=[],readyMarkers=[]
+    for(const o of s.solids){
+      const owner=o.part?partByName.get(o.part):null
+      const status=!owner?'static':installed.has(owner.name)?'done':(allowed(owner,installed)||owner===selected)?'ready':'future'
+      const explodeOff=status==='ready'?glide(owner,0).normalize().multiplyScalar(Math.min(24,Math.max(15,(owner.insert?.travel??40)*.4))):V()
+      const rings=status==='ready'&&o===owner?[o.profile.outer,...o.profile.holes.slice(0,3)]:[o.profile.outer]
+      const projectedRings=rings.map(r=>decimate(r,20).map(([rx,ry])=>{
+        const w=V(rx,ry,0).applyMatrix4(o.rest).add(explodeOff)
+        const [px,py,pz]=proj(w)
+        expand(px,py)
+        return [px,py,pz]
+      }))
+      const pts0=projectedRings[0]
+      const depth=pts0.reduce((sum,pt)=>sum+pt[2],0)/(pts0.length||1)
+      items.push({status,owner,projectedRings,depth})
+    }
+    for(const p of s.parts){
+      if(installed.has(p.name)||!(allowed(p,installed)||p===selected))continue
+      const sc=worldCenter(p,0),dir=glide(p,0).normalize()
+      const ec=sc.clone().addScaledVector(dir,Math.min(24,Math.max(15,(p.insert?.travel??40)*.4)))
+      const sPt=proj(sc),ePt=proj(ec)
+      expand(sPt[0],sPt[1]);expand(ePt[0],ePt[1])
+      readyMarkers.push({p,sPt,ePt})
+    }
+    const spanX=Math.max(1,maxX-minX),spanY=Math.max(1,maxY-minY)
+    const k3=Math.min(324/spanX,178/spanY),cx3=(minX+maxX)/2,cy3=(minY+maxY)/2
+    const tx=px=>180+(px-cx3)*k3,ty=py=>108+(py-cy3)*k3
+    items.sort((a,b)=>a.depth-b.depth)
+    let isoSvg=`<rect x="6" y="6" width="348" height="202" rx="12" fill="#f7ebd5" stroke="#9e6d42" stroke-width="1.2" stroke-opacity=".58"/>`
+    isoSvg+=`<path d="M18 18h10M18 18v10M342 18h-10M342 18v10M18 196h10M18 196v-10M342 196h-10M342 196v-10" stroke="#b8895b" stroke-width="1" opacity=".55"/>`
+    for(const it of items){
+      const d=it.projectedRings.map(r=>'M'+r.map(([px,py])=>tx(px).toFixed(1)+','+ty(py).toFixed(1)).join('L')+'Z').join('')
+      if(it.status==='static'){
+        isoSvg+=`<path d="${d}" fill="#c6a076" fill-opacity=".22" stroke="#7a4e2c" stroke-opacity=".55" stroke-width=".65"/>`
+      }else if(it.status==='done'){
+        isoSvg+=`<path d="${d}" fill="#e9c487" stroke="#5c3318" stroke-width=".9"/>`
+      }else if(it.status==='future'){
+        isoSvg+=`<path d="${d}" fill="none" stroke="#996e46" stroke-opacity=".26" stroke-dasharray="2.5 2.5" stroke-width=".55"/>`
+      }else{
+        const fill=it.owner===selected?'#ffd166':'#ffba49'
+        isoSvg+=`<path d="${d}" fill="${fill}" fill-opacity=".88" fill-rule="evenodd" stroke="#853506" stroke-width="1.2"/>`
+      }
+    }
+    for(const {sPt,ePt} of readyMarkers){
+      const sx=tx(sPt[0]),sy=ty(sPt[1]),ex=tx(ePt[0]),ey=ty(ePt[1])
+      const dx=sx-ex,dy=sy-ey,len=Math.hypot(dx,dy)
+      isoSvg+=`<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="3.6" fill="#ffe19e" stroke="#a64506" stroke-width="1.35"/>`
+      if(len>6){
+        const ux=dx/len,uy=dy/len,hx=sx-ux*4,hy=sy-uy*4,nx=-uy,ny=ux
+        const b1x=hx-ux*5.5+nx*3.4,b1y=hy-uy*5.5+ny*3.4
+        const b2x=hx-ux*5.5-nx*3.4,b2y=hy-uy*5.5-ny*3.4
+        isoSvg+=`<path d="M${ex.toFixed(1)},${ey.toFixed(1)}L${hx.toFixed(1)},${hy.toFixed(1)}" stroke="#b84e08" stroke-width="1.45" stroke-dasharray="3 2.5"/>`
+        isoSvg+=`<path d="M${hx.toFixed(1)},${hy.toFixed(1)}L${b1x.toFixed(1)},${b1y.toFixed(1)}L${b2x.toFixed(1)},${b2y.toFixed(1)}Z" fill="#b84e08" stroke="none"/>`
+      }
+    }
+    const maxTier=Math.max(1,...s.parts.map(p=>p.tier??1))
+    const tierRows=[]
+    for(let t=1;t<=maxTier;t++){
+      const g=s.parts.filter(p=>(p.tier??1)===t)
+      if(g.length)tierRows.push([t,g])
+    }
+    const T=tierRows.length,gap=6,y0=216,totalH=238,rowH=(totalH-gap*(T-1))/T
+    let boardSvg=''
+    tierRows.forEach(([tierVal,rowParts],ti)=>{
+      const ry=y0+ti*(rowH+gap),cy=ry+rowH/2
+      const rowReady=rowParts.some(p=>!installed.has(p.name)&&isPartReady(p))
+      const pipCol=rowReady?'#b84e08':'#8a5b34'
+      for(let d=0;d<tierVal;d++){
+        boardSvg+=`<circle cx="15" cy="${(cy+(d-(tierVal-1)/2)*5.4).toFixed(1)}" r="2" fill="${pipCol}" stroke="none"/>`
+      }
+      if(ti<T-1){
+        const ay=(ry+rowH+gap/2).toFixed(1)
+        boardSvg+=`<path d="M12 ${ay}l3 3.2 3-3.2" stroke="#a47444" stroke-width="1.35" fill="none"/>`
+      }
+      const n=rowParts.length,cGap=5,availW=324
+      const cardW=Math.min(82,(availW-cGap*(n-1))/n),cardH=rowH
+      rowParts.forEach((p,pi)=>{
+        const cx=28+pi*(cardW+cGap)+cardW/2
+        const done=installed.has(p.name),isSel=p===selected,ready=!done&&isPartReady(p)
+        const safeName=esc(p.name)
+        const bg=isSel?'fill="#ffe29c" stroke="#c75908" stroke-width="1.8"':
+          ready?'fill="#fff6df" stroke="#c87a24" stroke-width="1.35"':
+          done?'fill="#edd6b0" fill-opacity=".62" stroke="#8b623f" stroke-opacity=".55" stroke-width="1"':
+          'fill="#efe2cb" fill-opacity=".42" stroke="#99704a" stroke-opacity=".45" stroke-dasharray="2.5 2.5" stroke-width="1"'
+        const shape=trayShape(p),box=bounds(shape)
+        const k=Math.min((cardW-10)/box.w,(cardH-10)/box.h)
+        const fillShape=done?'#d2b07d':(ready||isSel)?'#ffcb6d':'#dec193'
+        let inner=`<rect x="${(-cardW/2).toFixed(1)}" y="${(-cardH/2).toFixed(1)}" width="${cardW.toFixed(1)}" height="${cardH.toFixed(1)}" rx="7" ${bg}/>`
+        inner+=`<path class="m-shape" data-part="${safeName}" transform="scale(${k.toFixed(4)}) translate(${(-box.cx).toFixed(2)} ${box.cy.toFixed(2)})" d="${pathData(shape)}" fill="${fillShape}" fill-rule="evenodd" stroke-width="1.2"/>`
+        if(done){
+          inner+=group((cardW/2-8).toFixed(1),(cardH/2-8).toFixed(1),'<g class="checked" stroke="#fff2cf"><circle r="7" fill="#925323" stroke="none"/><path d="M-3.5 0l2.6 2.6 4.8-5.2" stroke-width="1.6"/></g>')
+        }else if(ready){
+          inner+=`<circle cx="${(cardW/2-6).toFixed(1)}" cy="${(-cardH/2+6).toFixed(1)}" r="2.7" fill="#d9670a" stroke="none"/>`
+        }
+        boardSvg+=`<g class="m-part" data-pick="${safeName}" transform="translate(${cx.toFixed(1)} ${cy.toFixed(1)})">${inner}</g>`
+      })
+    })
+    blueprint.innerHTML=isoSvg+boardSvg
+    return
+  }
+  blueprint.setAttribute('viewBox','0 0 360 370')
   function part(index,x,y,tier,w=66,h=66){
     const p=s.parts[index-1],shape=trayShape(p)
     const box=bounds(shape),k=Math.min(w/box.w,h/box.h)
-    const safeName=p.name.replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;')
+    const safeName=esc(p.name)
     let drawing=`<path data-part="${safeName}" transform="scale(${k}) translate(${-box.cx} ${box.cy})" d="${pathData(shape)}" fill="#edcc94" fill-rule="evenodd" stroke-width="${1.4/k}"/>`
     for(let i=0;i<tier;i++)drawing+=dot((i-(tier-1)/2)*9,-44)
     if(installed.has(p.name)){
@@ -564,15 +785,7 @@ function renderManual(){
   }
   const rule='<path d="M10 222H350M10 300H350" stroke="#a47444" opacity=".55" stroke-dasharray="3 5" stroke-width="1.5"/>'
   let flow
-  if(cartridge){
-    const cols=Math.min(4,Math.max(1,Math.ceil(s.parts.length/2)))
-    const rows=Math.ceil(s.parts.length/cols),dx=350/cols,dy=210/rows
-    flow=s.parts.map((p,i)=>{
-      const x=5+dx*(i%cols+.5),y=5+dy*(Math.floor(i/cols)+.5)
-      return part(i+1,x,y,Math.min(5,p.requires.length+1),Math.min(74,dx*.64),Math.min(73,dy*.68))+
-        (i%cols!==cols-1&&i+1<s.parts.length?arrow(x+dx/2,y):'')
-    }).join('')
-  }else if(s.id===1){
+  if(s.id===1){
     const saddle=path('M-33 5l32-13L33 4 1 18zM-33 5v9L1 27l32-14V4M1 18v9M-18 4l7-3 7 3-7 3zM5 5l7-3 7 3-7 3zM-11-27v20m-5-5 5 5 5-5M12-27v20m-5-5 5 5 5-5')
     flow=part(1,54,110,1,92,70)+arrow(119,110)+group(179,110,saddle)+arrow(240,110)+icon('wheel',302,110,78)+group(302,110,path('M-32 12A34 34 0 1 1 31 15m-9-4 9 4 4-10'))
   }else if(s.id===2){
@@ -595,6 +808,22 @@ function renderManual(){
   const orbit=path('M-14-8 0-15 14-8V8L0 15-14 8zM-14-8 0 0 14-8M0 0v15M-20-3C-42 15 42 15 20-3m-1 7 1-7 7 2')
   blueprint.innerHTML=flow+rule+controls+group(47,336,drag)+arrow(99,336)+group(145,336,orbit)
     +dot(190,336,2)+icon('zoom',230,336,40)+dot(270,336,2)+icon('wheel',316,336,60)
+}
+blueprintEl.onclick=e=>{
+  if(!cartridge)return
+  const card=e.target.closest('[data-pick]')
+  if(!card)return
+  const p=s.parts.find(x=>x.name===card.dataset.pick)
+  if(!p||installed.has(p.name))return
+  toggleManual()
+  liftPart(p)
+  const dir=glide(p,0).normalize(),viewDir=V(0,0,1).applyQuaternion(camQ)
+  if(dir.dot(viewDir)<-0.15){
+    yaw=Math.atan2(dir.x,dir.z)
+    elev=clamp(Math.asin(clamp(dir.y,-.9,.9)),-.45,.55)
+    camQ=quatFromYawElev(yaw,elev)
+    updateCamera()
+  }
 }
 function toggleManual(){
   if(gesture||pinch)return
@@ -624,15 +853,17 @@ window.addEventListener('contextmenu',e=>e.preventDefault())
 start(1)
 requestAnimationFrame(frame)
 window.__KINETIC_TEST__={
-  state:()=>({stage:legacyMode?s.id:activeStage,stageId:s.id,campaign:CAMPAIGN,zoom,zoomGoal,target:targetJoint?.name??null,manualOpen:!manual.hidden,held:parked?project(hoverPos):null,lastDrop,yaw,elev,split,tip,parked,gesture:gesture?.kind,grip:cartridge?null:project(pos(s.solids.find(o=>o.name==="handle4").pose(angle))),installed:[...installed],complete:installed.size===s.parts.length,selected:selected?.name,angle,speed,busy:!!animation,
-    parts:s.parts.map(p=>({name:p.name,turn:p.turn,placedTurn:p.placedTurn,sym:p.sym,part:tray(p),socket:socket(p)}))}),
+  state:()=>({stage:legacyMode?s.id:activeStage,stageId:s.id,campaign:CAMPAIGN,zoom,zoomGoal,target:targetJoint?.name??null,manualOpen:!manual.hidden,held:parked?project(hoverPos):null,lastDrop,yaw,elev,
+    camUpY:cartridge?V(0,1,0).applyQuaternion(camQ).y:1,...sceneFlags(),
+    split,tip,parked,gesture:gesture?.kind,grip:cartridge?null:project(pos(s.solids.find(o=>o.name==="handle4").pose(angle))),installed:[...installed],complete:installed.size===s.parts.length,selected:selected?.name,angle,speed,busy:!!animation,
+    parts:s.parts.map(p=>({name:p.name,turn:p.turn,placedTurn:p.placedTurn,sym:p.sym,tier:p.tier??1,equiv:p.equiv??null,part:tray(p),socket:socket(p)}))}),
   loadStage,
-  drop(name,q){selected=s.parts.find(p=>p.name===name);return attempt(selected,q??socket(selected))},
+  drop(name,q){selected=s.parts.find(p=>p.name===name);if(q)parked=false;return attempt(selected,q??socket(selected))},
   rotate,crank(a){speed=0;turn(a);place()},
   transforms:()=>Object.fromEntries(s.solids.filter(o=>o.mesh.visible).map(o=>[o.name,(o.batched?o.pose(angle):o.mesh.matrix).toArray()])),
   metrics:()=>({calls:renderer.info.render.calls,triangles:renderer.info.render.triangles}),
   view(y,e,detail=false){
-    yaw=y;elev=e
+    yaw=y;elev=e;camQ=quatFromYawElev(yaw,elev)
     if(cartridge){
       const c=s.blueprint.camera,d=detail?c.detail:null
       s.focus=d?.focus??c.focus;s.view=d?.width??c.view;s.height=d?.height??c.height

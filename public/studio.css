@@ -60,7 +60,14 @@ main.left-hand #card{justify-items:start}
 #fret{position:absolute;inset:6px;width:calc(100% - 12px);height:calc(100% - 12px);display:block;overflow:visible}
 #fret path{stroke-linejoin:round;stroke:#542d1a;stroke-width:1.45px;vector-effect:non-scaling-stroke}
 #fret .void{fill:#926848;stroke:#402114;stroke-width:2.3px;filter:url(#recess) drop-shadow(0 1px .4px #ffebba)}
-#fret .part{fill:url(#wood);cursor:grab;filter:drop-shadow(.6px 1.2px .4px #fff4d6)}
+#fret .part{fill:url(#wood);cursor:grab;filter:drop-shadow(.6px 1.2px .4px #fff4d6);transition:opacity .2s ease}
+#fret .locked{opacity:.48;filter:saturate(.55) contrast(.92)}
+#fret .prereq-flash{animation:prereq-pulse .4s ease-in-out 3!important;stroke:#d45d00!important;stroke-width:2.5px!important}
+@keyframes prereq-pulse{50%{filter:drop-shadow(0 0 6px #ff9d1c) brightness(1.18);transform:translateY(-2px)}}
+#blueprint .m-part{cursor:pointer;pointer-events:all}
+#blueprint .m-shape{vector-effect:non-scaling-stroke}
+#blueprint .m-part:hover rect{filter:brightness(1.06)}
+main.cartridge #card{width:min(94%,412px)}
 #fret .ready{animation:lift-card 3.4s ease-in-out infinite;--rise:-.9px}
 #fret .wing{--rise:-1.65px;animation-duration:2.3s;animation-delay:-.7s}
 @keyframes lift-card{
