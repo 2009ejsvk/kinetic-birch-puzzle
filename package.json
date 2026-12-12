@@ -1,0 +1,18 @@
+{
+  "name": "kinetic-birch-puzzle",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "serve": "node server.mjs",
+    "build:pages": "node scripts/build_pages.mjs",
+    "verify:cad": "node scripts/verify_geometry.mjs",
+    "verify:e2e": "node scripts/verify_e2e.mjs"
+  },
+  "dependencies": {
+    "three": "^0.174.0"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.50.0"
+  }
+}
