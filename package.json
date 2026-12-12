@@ -6,6 +6,7 @@
   "scripts": {
     "serve": "node server.mjs",
     "build:pages": "node scripts/build_pages.mjs",
+    "verify:glider": "node scripts/verify_glider.mjs",
     "verify:cad": "node scripts/verify_geometry.mjs",
     "verify:e2e": "node scripts/verify_e2e.mjs"
   },

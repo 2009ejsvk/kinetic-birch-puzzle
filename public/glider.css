@@ -1,0 +1,9 @@
+body.glider-mode{margin:0;height:100%;overflow:hidden;background:#14192d;display:grid;place-items:center}
+body.glider-mode main{display:none!important}
+#glider-root{width:100%;height:100dvh;display:grid;place-items:center}
+#glider-root canvas{z-index:0}
+#glider-root [data-mute]{appearance:none;background:none;border:0;padding:0;cursor:pointer;position:absolute;top:max(2.6%,env(safe-area-inset-top));right:4%;width:38px;height:38px;display:grid;place-items:center;pointer-events:auto;filter:drop-shadow(0 3px 4px #160c0f99);-webkit-tap-highlight-color:transparent}
+#glider-root [data-mute]:active{transform:scale(.94)}
+#glider-root [data-mute].off .waves{display:none}
+#glider-root [data-mute] .slash{display:none}
+#glider-root [data-mute].off .slash{display:block}

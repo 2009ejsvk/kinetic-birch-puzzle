@@ -78,6 +78,7 @@ function maxMatrixDelta(a, b) {
 const server = serveDistSubpath()
 await once(server, 'listening')
 const baseUrl = `http://127.0.0.1:${server.address().port}${PREFIX}`
+const puzzleUrl = `${baseUrl}?mode=puzzle`
 let browser
 try {
   mkdirSync('qa/campaign', { recursive: true })
@@ -97,7 +98,7 @@ try {
     hasTouch: true,
   })
   attachListeners(page)
-  await page.goto(baseUrl)
+  await page.goto(puzzleUrl)
   await page.waitForFunction(() => !!window.__KINETIC_TEST__, null, { timeout: 20000 })
 
   const waitFree = () => page.waitForFunction(() => !window.__KINETIC_TEST__.state().busy, null, { timeout: 20000 })
@@ -323,7 +324,7 @@ try {
     hasTouch: true,
   })
   attachListeners(fold)
-  await fold.goto(baseUrl)
+  await fold.goto(puzzleUrl)
   await fold.waitForFunction(() => !!window.__KINETIC_TEST__, null, { timeout: 20000 })
   await fold.locator('#levels button:nth-child(2)').tap()
   await fold.waitForFunction(() => window.__KINETIC_TEST__.state().stageId === 'theatre', null, { timeout: 20000 })
