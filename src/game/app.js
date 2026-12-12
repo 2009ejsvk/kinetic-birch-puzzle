@@ -45,10 +45,12 @@ function start(id){
   fret.setAttribute('viewBox','0 0 '+w+' '+h)
   fret.innerHTML='<defs><filter id="recess" x="-15%" y="-15%" width="130%" height="130%"><feOffset dy="1.3" dx=".5"/><feGaussianBlur stdDeviation=".42"/><feComposite in2="SourceAlpha" operator="arithmetic" k2="-1" k3="1" result="prev"/><feFlood flood-color="#341909"/><feComposite in2="prev" operator="in"/><feComposite in2="SourceGraphic" operator="over"/></filter><pattern id="wood" patternUnits="userSpaceOnUse" width="'+w+'" height="'+h+'"><image href="'+url+'" width="'+w+'" height="'+h+'" preserveAspectRatio="none"/></pattern></defs>'
   for(const p of s.parts){
-    p.turn=p.step
+    p.turn=p.turnGoal=p.visTurn=p.step
+    const cut=sheetPath(p)
+    p.contour=cut.outer
     for(const k of ['void','part']){
       const el=document.createElementNS(fret.namespaceURI,'path')
-      el.setAttribute('d',pathData(sheetPath(p)));el.setAttribute('class',k)
+      el.setAttribute('d',pathData(cut));el.setAttribute('class',k)
       el.setAttribute('fill-rule','evenodd')
       el.style.pointerEvents='none'
       fret.append(el);p[k+'El']=el
@@ -72,11 +74,16 @@ function ui(){
   dirty=true
 }
 function rotate(){
-  if(!selected||animation||gesture)return
+  if(!selected||gesture||animation?.ok||animation?.returning)return
+  animation=null // A rejection bounce can be interrupted by the next turn.
   selected.turn=(selected.turn+1)%4
-  selected.hint=false
+  selected.turnGoal++
+  const fit=parked?null:fitting(selected,tip)
+  selected.hint=fit==='orientation'
   if(parked)park()
-  sound('tick');ui()
+  sound('tick')
+  if(fit==='fit')attempt(selected,tip)
+  else ui()
 }
 function point(e){
   const b=main.getBoundingClientRect()
@@ -88,15 +95,32 @@ function tray(p){
 }
 const socket=p=>project(pos(p.pose(angle)))
 const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y)
+function hitContour(q,ring,margin=18,hit={}){
+  let inside=false,nearest=Infinity
+  for(let i=1;i<ring.length;i++){
+    const a=ring[i-1],b=ring[i],dx=b.x-a.x,dy=b.y-a.y
+    const x=q.x-a.x,y=q.y-a.y
+    if((a.y>q.y)!==(b.y>q.y)&&x<dx*y/dy)inside=!inside
+    const t=clamp((x*dx+y*dy)/(dx*dx+dy*dy||1),0,1)
+    nearest=Math.min(nearest,(x-dx*t)**2+(y-dy*t)**2)
+  }
+  hit.distance=inside?0:Math.sqrt(nearest)
+  return hit.distance<=margin
+}
 function pick(q){
-  const pts=s.parts.filter(p=>!installed.has(p.name))
-  const factor=fret.getScreenCTM().a
-  let best=Infinity,choice=null
-  for(const p of pts){
-    const t=tray(p),{w,h}=bounds(sheetPath(p))
-    const dx=Math.abs(t.x-q.x),dy=Math.abs(t.y-q.y)
-    const score=Math.hypot(dx/Math.max(23,w*factor/2),dy/Math.max(23,h*factor/2))
-    if(dx<=Math.max(21,w*factor/2+3)&&dy<=Math.max(21,h*factor/2+3)&&score<best){best=score;choice=p}
+  const m=fret.getScreenCTM(),box=main.getBoundingClientRect()
+  m.e-=box.left;m.f-=box.top
+  const local=(x,y)=>({x:m.a*x+m.c*y+m.e,y:m.b*x+m.d*y+m.f})
+  let best=Infinity,center=Infinity,choice=null
+  for(const p of s.parts){
+    if(installed.has(p.name))continue
+    // Mirror pathData's CAD-to-SVG Y flip. Bores and slots stay tappable.
+    const ring=p.contour.map(([x,y])=>local(x,-y)),hit={}
+    if(!hitContour(q,ring,18,hit))continue
+    const d=dist(q,local(p.x,p.y))
+    if(hit.distance<best||(hit.distance===best&&d<center)){
+      best=hit.distance;center=d;choice=p
+    }
   }
   return choice
 }
@@ -113,7 +137,11 @@ function reach(start,q,origin){
     y:clamp((origin?origin.y+dy:q.y-60)+Math.min(0,dy)*1.5,36,height-30)}
 }
 function liftPart(p){
-  if(selected)selected.hint=false
+  if(selected){
+    selected.hint=false
+    selected.visTurn=selected.turnGoal=selected.turn
+  }
+  p.visTurn=p.turnGoal=p.turn
   selected=p;selected.partEl.classList.remove('ready')
   speed=0;park();sound('punch')
 }
@@ -140,7 +168,7 @@ function nearest(q){
 function loose(p,q){
   // Every CAD part's local origin is its joinery datum. Keep that origin on
   // the pointer ray in free space, then ease onto the nearest approach axis.
-  const m=seated(p,angle,p.turn)
+  const m=seated(p,angle,p.visTurn)
   const location=screen(q.x,q.y,pos(m)).addScaledVector(camera.getWorldDirection(V()),-liftDistance)
   const {joint,d}=nearest(q)
   if(!parked&&d<58){
@@ -167,7 +195,8 @@ function attempt(p,q,putback=false){
   const returning=putback||(result==='socket'&&s.parts.every(other=>dist(q,socket(other))>58))
   if(!putback)lastDrop=result
   p.hint=result==='orientation'
-  animation={ok,p,now:performance.now(),result,from,path,startAngle:angle,endAngle,teeth,returning}
+  animation={ok,p,now:performance.now(),result,from,path,startAngle:angle,endAngle,teeth,returning,
+    startTurn:p.visTurn,endTurn:p.turnGoal}
   gesture=null;speed=0
   if(!ok)sound(putback?'tick':'stop')
   ui()
@@ -186,7 +215,7 @@ function place(){
 function animate(now){
   const {p,ok,from,returning,result}=animation
   const t=clamp((now-animation.now)/(ok?355:returning?350:245),0,1)
-  const {path,startAngle,endAngle,teeth}=animation
+  const {path,startAngle,endAngle,teeth,startTurn,endTurn}=animation
   const end=pos(p.pose(endAngle))
   const m=p.mesh.matrix
   p.mesh.visible=true
@@ -196,11 +225,13 @@ function animate(now){
       angle=startAngle+(endAngle-startAngle)*a
       place()
     }
-    const u=(path.length-2)*(1-(1-a)**3),i=Math.floor(u)
+    // Finish the visual turn before the exact, CAD-checked insertion leg.
+    const ease=1-(1-a)**3,showTurn=a<1?startTurn+(endTurn-startTurn)*ease:p.turn
+    const u=(path.length-2)*ease,i=Math.floor(u)
     const offset=a===1?path.at(-2).clone().multiplyScalar((1-travel)**2):
       path[i].clone().lerp(path[i+1],u-i)
     for(const o of s.solids)if(o.part===p.name){
-      const target=seated(o,endAngle,o===p?p.turn:0)
+      const target=seated(o,endAngle,o===p?showTurn:0)
       o.mesh.visible=true
       o.mesh.matrix.copy(target).setPosition(pos(target).add(offset))
       o.mesh.matrixWorldNeedsUpdate=true
@@ -228,14 +259,19 @@ function animate(now){
       burst(end,now);sound('snap')
       if(installed.size===s.parts.length){completed.add(s.id);speed=2.5;sound('complete')}
     }
-    if(ok||returning){selected=null;tip=null}
+    if(ok||returning){p.visTurn=p.turnGoal=p.turn;selected=null;tip=null}
     animation=null;ui();place()
   }
 }
 function frame(now){
   const dt=clamp((now-last)/1000,0,.04);last=now
-  if(Math.abs(speed)>.015&&!animation&&gesture?.kind!=='wheel'&&gesture?.kind!=='lift'){
-    turn(angle+speed*dt);speed*=Math.exp(-dt*.83)
+  if(Math.abs(speed)>.015&&!animation&&gesture?.kind!=='lift'&&!(gesture?.kind==='wheel'&&gesture.moved)){
+    turn(angle+speed*dt);speed*=Math.exp(-dt*.72)
+  }
+  if(selected&&!animation&&selected.visTurn!==selected.turnGoal){
+    selected.visTurn+=(selected.turnGoal-selected.visTurn)*(1-Math.exp(-dt*26))
+    if(Math.abs(selected.turnGoal-selected.visTurn)<.003)selected.visTurn=selected.turnGoal
+    dirty=true
   }
   if(dirty||animation||dust.visible){
     dirty=false
@@ -259,7 +295,7 @@ function turn(a){
   if(Math.floor(angle*4)!==Math.floor(a*4)&&now-tickTime>39){sound('gear');tickTime=now}
   angle=a;dirty=true
 }
-function wheelAngle(q,c){return Math.atan2(c.y-q.y,q.x-c.x)}
+function wheelAngle(q,c){return dist(q,c)>=8?Math.atan2(c.y-q.y,q.x-c.x):null}
 const raycaster=new Raycaster()
 function ray(q){
   raycaster.setFromCamera({x:2*q.x/width-1,y:1-2*q.y/height},camera)
@@ -297,25 +333,25 @@ main.addEventListener('pointerdown',e=>{
   if(wheel.contains(e.target)){
     const b=wheel.getBoundingClientRect(),center=point({clientX:b.left+b.width/2,clientY:b.top+b.height/2})
     gesture={kind:'wheel',center,theta:wheelAngle(q,center),time:e.timeStamp}
-    speed=0
   }else if(e.target.closest('button'))return
   else if(q.y>=split){
     const origin=tip
-    if(!selected){
-      selected=pick(q)
-      if(!selected)return
-      selected.partEl.classList.remove('ready')
-      tip=reach(q,q)
-      sound('punch')
+    if(!selected)selected=pick(q)
+    if(!selected)gesture={kind:'orbit',yaw,elev}
+    else{
+      if(!origin){
+        selected.partEl.classList.remove('ready')
+        tip=reach(q,q)
+        sound('punch')
+      }
+      speed=0;gesture={kind:'lift',origin}
     }
-    speed=0;gesture={kind:'lift',origin}
   }else if(heldHit(q)){
     speed=0;gesture={kind:'lift',origin:tip,direct:true}
   }else{
     const hit=!selected&&crankHit(q)
     if(hit){
       gesture={kind:'wheel',...hit,theta:pointerAngle(q,hit),time:e.timeStamp}
-      speed=0
     }else gesture={kind:'orbit',yaw,elev}
   }
   Object.assign(gesture,{start:q,id:e.pointerId,moved:false})
@@ -332,10 +368,12 @@ main.addEventListener('pointermove',e=>{
   }else if(g.kind==='orbit'&&g.moved){
     yaw=g.yaw-x*.009;elev=clamp(g.elev+y*.007,.06,1.3)
     updateCamera()
-  }else if(g.kind==='wheel'){
-    const theta=pointerAngle(q,g),delta=theta-g.theta
-    const da=Math.atan2(Math.sin(delta),Math.cos(delta))
-    turn(angle+da);speed=clamp(da*1000/Math.max(12,e.timeStamp-g.time),-9,9)
+  }else if(g.kind==='wheel'&&g.moved){
+    const theta=pointerAngle(q,g)
+    if(theta!==null&&g.theta!==null){
+      const delta=theta-g.theta,da=Math.atan2(Math.sin(delta),Math.cos(delta))
+      turn(angle+da);speed=clamp(da*1000/Math.max(12,e.timeStamp-g.time),-14,14)
+    }
     g.theta=theta;g.time=e.timeStamp
   }
   dirty=true
@@ -355,7 +393,10 @@ main.addEventListener('pointerup',e=>{
     }
   }
   if(g.kind==='orbit'&&!g.moved&&selected){parked=false;attempt(selected,q)}
-  if(g.kind==='wheel'&&!g.moved)speed=4.5
+  if(g.kind==='wheel'&&!g.moved){
+    speed=clamp(Math.max(0,speed)+4.8,4.8,15)
+    sound('tick');dirty=true
+  }
   ui()
 })
 main.addEventListener('pointercancel',e=>{
@@ -387,7 +428,7 @@ window.addEventListener('contextmenu',e=>e.preventDefault())
 start(1)
 requestAnimationFrame(frame)
 window.__KINETIC_TEST__={
-  state:()=>({stage:s.id,lastDrop,yaw,elev,split,tip,parked,gesture:gesture?.kind,grip:project(pos(s.solids.find(o=>o.name==="handle4").pose(angle))),installed:[...installed],complete:installed.size===s.parts.length,selected:selected?.name,angle,busy:!!animation,
+  state:()=>({stage:s.id,lastDrop,yaw,elev,split,tip,parked,gesture:gesture?.kind,grip:project(pos(s.solids.find(o=>o.name==="handle4").pose(angle))),installed:[...installed],complete:installed.size===s.parts.length,selected:selected?.name,angle,speed,busy:!!animation,
     parts:s.parts.map(p=>({name:p.name,turn:p.turn,placedTurn:p.placedTurn,sym:p.sym,part:tray(p),socket:socket(p)}))}),
   drop(name,q){selected=s.parts.find(p=>p.name===name);return attempt(selected,q??socket(selected))},
   rotate,crank(a){speed=0;turn(a);place()},

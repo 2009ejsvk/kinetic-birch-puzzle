@@ -76,7 +76,7 @@ try{
     assert.ok(!(await state()).selected)
     assert.ok(!(await transform())[selected])
   }
-  async function drag(name,{reject,mid=false,target=name,miss=0,touch}={}){
+  async function drag(name,{reject,mid=false,target=name,miss=0,touch,duringBounce}={}){
     const before=await state(),p=before.parts.find(p=>p.name===name)
     const {socket}=before.parts.find(p=>p.name===target)
     const held=before.selected===name
@@ -111,6 +111,7 @@ try{
     }
     if(touch)await touch('touchEnd')
     else await page.mouse.up()
+    if(duringBounce)await duringBounce()
     await wait()
     const after=await state()
     assert.equal(after.lastDrop,reject??'fit',name+' on '+target+' '+JSON.stringify(after))
@@ -153,6 +154,79 @@ try{
     await crank(0)
   }
   const rotate=()=>page.locator('#rotate').tap()
+  async function momentum(){
+    await crank(0)
+    const b=await page.locator('#wheel').boundingBox(),x=b.x+b.width/2,y=b.y+b.height/2
+    await page.mouse.click(x,y)
+    const first=await state()
+    assert.ok(first.speed>=4.5,'first tap speed '+first.speed)
+    await page.mouse.down()
+    const down=await state()
+    assert.equal(down.gesture,'wheel')
+    // Software WebGL can take longer than the hold interval to produce a frame.
+    const {held,elapsed}=await page.evaluate(async()=>{
+      const start=performance.now()
+      await Promise.all([new Promise(r=>setTimeout(r,95)),new Promise(r=>requestAnimationFrame(r))])
+      return {held:window.__KINETIC_TEST__.state(),elapsed:performance.now()-start}
+    })
+    assert.ok(held.gesture==='wheel'&&held.angle>down.angle&&held.speed>0,'wheel stalled on contact')
+    await page.mouse.up()
+    const stacked=await state()
+    assert.ok(stacked.speed>7.5&&stacked.speed<=15,'stacked speed '+stacked.speed)
+    console.log('390×844 · wheel',{first:first.speed,down:down.angle,held:held.angle,elapsed,stacked:stacked.speed})
+    await crank(0)
+    // Crossing the hub must not inject a half-turn.
+    await page.mouse.move(x-18,y)
+    await page.mouse.down()
+    await page.mouse.move(x,y)
+    await page.mouse.move(x+18,y)
+    await page.mouse.up()
+    assert.equal((await state()).angle,0)
+    await crank(0)
+  }
+  async function boardOrbit(corner=false){
+    const before=await state(),b=await checkSheet()
+    const x=b.x+(corner?24:b.width/2),y=b.y+(corner?b.height-24:b.height/2)
+    assert.ok(y>=before.split&&!before.selected)
+    await page.mouse.move(x,y)
+    await page.mouse.down()
+    await page.mouse.move(x+80,y,{steps:5})
+    const mid=await state()
+    assert.equal(mid.gesture,'orbit')
+    assert.ok(!mid.selected&&Math.abs(mid.yaw-before.yaw)>.15)
+    await page.mouse.up()
+    assert.ok(!(await state()).selected)
+    console.log('390×844 · board orbit',{stage:before.stage,x,y,yaw:before.yaw,to:mid.yaw})
+    await page.locator('#reset').tap()
+    assert.equal((await state()).yaw,before.yaw)
+  }
+  async function rotateToSeat(name,turn){
+    await rotate()
+    await wait()
+    const after=await state(),p=after.parts.find(p=>p.name===name)
+    assert.equal(after.lastDrop,'fit')
+    assert.ok(after.installed.includes(name)&&!after.selected)
+    assert.equal(p.placedTurn,turn)
+    console.log(page.viewportSize().width,'· auto-seat',{stage:after.stage,name,placedTurn:p.placedTurn,installed:after.installed})
+    await blank()
+    return after
+  }
+  async function rapidRotation(){
+    await page.locator('#pick').tap()
+    const b=await page.locator('#rotate').boundingBox()
+    const tap=()=>page.touchscreen.tap(b.x+b.width/2,b.y+b.height/2)
+    await tap();await tap()
+    assert.equal((await state()).parts[0].turn,2)
+    await drag('P1',{reject:'orientation',duringBounce:async()=>{
+      const bounce=await state()
+      assert.ok(bounce.busy&&bounce.lastDrop==='orientation')
+      await tap()
+      const first=await state()
+      assert.ok(!first.busy&&first.parts[0].turn===3)
+      assert.ok(await page.locator('#rotate.hint').isVisible())
+    }})
+    await rotateToSeat('P1',0)
+  }
   async function tallPhone(){
     await page.setViewportSize({width:412,height:915})
     await settle()
@@ -193,19 +267,16 @@ try{
       if(id!=='putback')assert.ok(b.x+b.width/2>=206)
     }
     await drag('P1',{reject:'orientation'})
-    await rotate()
-    assert.equal((await state()).parts[0].turn,0)
-    await page.touchscreen.tap(295,735)
-    await wait()
-    assert.equal((await state()).lastDrop,'fit')
-    assert.deepEqual((await state()).installed,['P1'])
+    const seated=await rotateToSeat('P1',0)
+    assert.equal(seated.parts[0].turn,0)
+    assert.deepEqual(seated.installed,['P1'])
     for(const name of ['P2','P3','P4'])await drag(name)
     await next()
     for(const name of ['P1','P2','P6','P3','P4','P5','P7'])await drag(name)
     assert.ok((await state()).complete)
     const minY=await page.evaluate(()=>Math.min(...window.thumb.map(p=>p.y)))
     assert.ok(minY>=460,'top-half pointer at '+minY)
-    console.log('412×915 · all stages · shortest pointer y',minY,'· wing travel',travel,'· tap, steer, rotate, retry')
+    console.log('412×915 · all stages · shortest pointer y',minY,'· wing travel',travel,'· tap, steer, rotate, auto-seat')
   }
   async function resetViewport(width,height){
     await page.setViewportSize({width,height})
@@ -289,13 +360,18 @@ try{
   await resetViewport(412,915)
   await tallPhone()
   await resetViewport(390,844)
+  await rapidRotation()
+  await resetViewport(390,844)
   await shot('01_stage1_initial')
   await drag('P1',{mid:true})
   await motion('drive','pinion','pushrod','P1','wing-R','reverse1','reverse-1')
   await direct()
   await shot('03_stage1_complete')
+  await momentum()
+  await boardOrbit()
   await next()
   await shot('04_stage2_initial')
+  await boardOrbit(true)
   const p1s2=(await state()).parts.find(p=>p.name==='P1')
   await page.touchscreen.tap(p1s2.part.x,p1s2.part.y)
   await settle()
@@ -327,8 +403,7 @@ try{
   for(const k of ['P2','P3','P4','cam-pin'])assert.deepEqual(idle[k],disconnected[k],k+' moves without P1')
   for(const k of ['crank','D-flat'])assert.notDeepEqual(idle[k],disconnected[k])
   await drag('P1',{reject:'orientation'})
-  await rotate()
-  await drag('P1')
+  await rotateToSeat('P1',0)
   await motion('P1','P2','P3','P4')
   await shot('05_stage2_complete')
   await next()
@@ -348,11 +423,14 @@ try{
   const tray=(await state()).parts.find(p=>p.name==='P5').part
   await page.touchscreen.tap(tray.x,tray.y)
   await rotate()
+  const parked=await state()
+  assert.ok(parked.parked&&parked.selected==='P5'&&!parked.installed.includes('P5'))
+  assert.equal(parked.parts.find(p=>p.name==='P5').turn,1)
   await drag('P5',{reject:'orientation'})
-  await rotate()
-  await drag('P5')
-  assert.equal((await state()).parts.find(p=>p.name==='P5').placedTurn,2)
-  assert.ok(Math.abs((await transform()).P5[0]+1)<1e-6,'seated half-turn was discarded')
+  await rotateToSeat('P5',2)
+  const halfTurn=(await transform()).P5[0]
+  assert.ok(Math.abs(halfTurn+1)<1e-6,'seated half-turn was discarded')
+  console.log('390×844 · P5 matrix[0]',halfTurn)
   await drag('P7',{target:'P5',reject:'socket'})
   await putback()
   await drag('P7')
