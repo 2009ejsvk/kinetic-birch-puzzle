@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>3D 원핸드 조작 실험실</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./lab3d.css">
+<script type="importmap">{"imports":{"three":"./vendor/three/build/three.module.min.js","three/addons/":"./vendor/three/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="lab-shell">
+  <canvas id="lab-canvas"></canvas>
+  <svg id="lab-stick" xmlns="http://www.w3.org/2000/svg"></svg>
+
+  <header id="lab-top">
+    <nav id="lab-tabs" aria-label="3D 조작 모드 선택">
+      <button type="button" data-mode="quarter" class="active">1 쿼터뷰</button>
+      <button type="button" data-mode="flight">2 3인칭비행</button>
+      <button type="button" data-mode="diorama">3 디오라마</button>
+      <button type="button" data-mode="marble">4 마블런</button>
+    </nav>
+    <div id="lab-utils">
+      <span id="lab-stat" aria-live="off">0/12 · 60fps</span>
+      <div class="util-btns">
+        <button type="button" id="btn-reset" title="위치 초기화" aria-label="위치 초기화">↻</button>
+        <button type="button" id="btn-tuner" title="감도·옵션 튜너" aria-label="옵션 튜너">⚙</button>
+        <button type="button" id="btn-mute" title="소리 켜기/끄기" aria-label="음소거 토글">🔊</button>
+      </div>
+    </div>
+  </header>
+
+  <aside id="lab-tuner" hidden></aside>
+
+  <div id="lab-hint" role="status"></div>
+</div>
+<script type="module" src="./src/lab3d/labApp.js"></script>
+</body>
+</html>

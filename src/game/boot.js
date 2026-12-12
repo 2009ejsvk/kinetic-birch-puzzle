@@ -1,5 +1,9 @@
 const params=new URLSearchParams(location.search)
-const puzzleMode=params.get('mode')==='puzzle'||params.has('puzzle')||params.get('legacy')==='1'
+const modeParam=params.get('mode')
+if(modeParam==='3d'||modeParam==='lab'){
+  location.replace('./lab3d.html'+location.hash)
+}else{
+const puzzleMode=modeParam==='puzzle'||params.has('puzzle')||params.get('legacy')==='1'
 
 if(puzzleMode){
   await import('./app.js')
@@ -12,4 +16,5 @@ if(puzzleMode){
   document.body.append(root)
   const {mountGlider}=await import('../glider/gliderApp.js')
   mountGlider(root)
+}
 }
